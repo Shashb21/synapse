@@ -33,6 +33,11 @@ describe("KAN-269 document structure extraction", () => {
       ["Slide 2 notes", "Explicit note"],
     ]);
     expect(document.fullText).not.toContain("Do not ingest");
+    await expect(extractRawUnits({ filename: "fictional-deck.pptx", buffer })).resolves.toContainEqual({
+      location: { kind: "slide", ref: "Slide 2 notes" },
+      heading: "Speaker notes",
+      text: "Explicit note",
+    });
   });
 
   it("preserves Word heading, paragraph, and table cell context", async () => {
@@ -51,6 +56,11 @@ describe("KAN-269 document structure extraction", () => {
       ["Table 1, row 2, column 2 (column header: Coverage; row header: North)", "table_cell", "34%"],
     ]);
     expect(document.blocks[0]!.heading).toBe("Evidence plan");
+    await expect(extractRawUnits({ filename: "fictional-report.docx", buffer })).resolves.toContainEqual({
+      location: { kind: "section", ref: "Paragraph 1" },
+      heading: "Evidence plan",
+      text: "Evidence plan",
+    });
   });
 
   it("accepts markdown aliases, removes one UTF-8 BOM, and retains valid multilingual text", async () => {

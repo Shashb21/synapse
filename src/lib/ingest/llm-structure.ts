@@ -235,13 +235,15 @@ export async function extractRawUnits(args: {
       ? { ...unit, extraction_warnings: warnings }
       : unit);
   }
-  // The local extractors already read PPTX, DOCX, XLSX and text; only their
-  // text and location are kept — the headings and kinds they guessed are not.
+  // PowerPoint slides and Word sections provide mechanical heading context.
+  // Plain text and spreadsheets use the existing text-and-location payload.
   const local = await parseLocalDocument(args);
   return local.blocks.map((block, index) => ({
     location: block.location,
     text: block.text,
-    heading: block.heading,
+    ...(block.heading !== undefined && (block.location.kind === "slide" || block.location.kind === "section")
+      ? { heading: block.heading }
+      : {}),
     ...(index === 0 && local.extraction_warnings.length ? { extraction_warnings: local.extraction_warnings } : {}),
   }));
 }
