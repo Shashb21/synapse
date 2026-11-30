@@ -5,6 +5,7 @@ import {
   iegpAction,
   planAction,
   firstPartialGap,
+  expectAgenticExchanges,
   runRecord,
   runStage,
   seedMapped,
@@ -114,10 +115,17 @@ test.describe("Hillclimb from edit rationales", () => {
   });
 
   test("files an eval run for the stage that produced it", async ({ page, request }) => {
-    await runStage(request, "S2", { dry_run: true });
+    const { run_id } = await runStage(request, "S2", { dry_run: true });
+    const { rounds } = await expectAgenticExchanges(request, run_id);
+    const { evals } = await stageSignals(request, run_id);
+    expect(evals).toContainEqual(expect.objectContaining({
+      run_id, stage: "S2",
+      metrics: expect.arrayContaining([expect.objectContaining({ name: "exchanges", value: rounds.length })]),
+    }));
     await page.goto("/admin/runs");
     await expect(page.getByRole("heading", { name: /^eval runs$/i })).toBeVisible();
-    await expect(page.getByText(/S2 · s2-gap-extract\.pcj/).first()).toBeVisible();
-    await expect(page.getByText(/exchanges 3/).first()).toBeVisible();
+    const evalRuns = page.getByRole("region", { name: /^eval runs$/i });
+    const stageRows = evalRuns.getByRole("listitem").filter({ hasText: /S2 · s2-gap-extract\.pcj/ });
+    await expect(stageRows.getByText(`exchanges ${rounds.length}`, { exact: true }).first()).toBeVisible();
   });
 });

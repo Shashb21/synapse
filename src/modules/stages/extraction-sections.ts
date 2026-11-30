@@ -89,7 +89,57 @@ export function promptBlockId(section: ExtractionSection | undefined, id: string
   return id ? section?.blocks.find(block => block.id === id)?.handle ?? id : id;
 }
 
+/** Map citation-normalized offsets back to the original source characters. */
+function quotationRange(source: string, quote: string): [number, number] | undefined {
+  const needle = normalize(quote);
+  if (!needle) return undefined;
+  const exact = source.indexOf(quote);
+  if (exact >= 0) return [exact, exact + quote.length];
+
+  const match = normalize(source).indexOf(needle);
+  if (match < 0) return undefined;
+  // Normalization collapses whitespace and lowercasing can expand a Unicode
+  // character. Walk the original spans to recover the exact source offsets.
+  let offset = 0;
+  let start = 0;
+  for (const span of source.matchAll(/\s+|\S/gu)) {
+    const value = span[0];
+    const whitespace = /^\s/.test(value);
+    if (whitespace && span.index === 0) continue;
+    const next = offset + (whitespace ? 1 : value.toLowerCase().length);
+    if (offset <= match && match < next) start = span.index;
+    if (next >= match + needle.length) return [start, span.index + value.length];
+    offset = next;
+  }
+  return undefined;
+}
+
+/** Give a critic the cited passage and nearby qualifiers from the supplied source text. */
+export function quotedSourceExcerpt(source: string, quote: string, limit: number): string {
+  if (limit <= 0) return "";
+  if (source.length <= limit) return source;
+  const range = quotationRange(source, quote);
+  if (!range) return source.slice(0, limit);
+  const [start, end] = range;
+  const before = Math.max(0, Math.floor((limit - (end - start)) / 2));
+  const windowStart = Math.max(0, Math.min(start - before, source.length - limit));
+  return source.slice(windowStart, windowStart + limit);
+}
+
 type Proposal = { document_id: string; source_section?: number; block_id?: string | null; source_quote: string };
+
+/** Use the block fragment where the proposal was grounded, with original block metadata. */
+export function extractionCriticEvidence(
+  document: ParsedDocumentRecord | undefined, section: ExtractionSection | undefined, candidate: Proposal, limit: number,
+) {
+  const block = document?.blocks.find(row => row.id === candidate.block_id);
+  if (!block) return undefined;
+  const text = candidate.source_section === undefined
+    ? block.text
+    : section?.blocks.find(fragment => fragment.id === block.id)?.text;
+  if (text === undefined) return undefined;
+  return { id: block.id, heading: block.heading, location: block.location, text: quotedSourceExcerpt(text, candidate.source_quote, limit) };
+}
 
 /** Remove the same sourced proposal repeated across windows, preserving distinct findings and sources. */
 export function reconcileSections<T extends Proposal>(rows: T[], fields: (row: T) => string[]): T[] {

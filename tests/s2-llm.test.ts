@@ -205,10 +205,13 @@ describe("S2 on the model path", () => {
     expect(asked.id).toBe(L2());
     expect(asked.problems.join(" ")).toMatch(/domain "real_world_stuff"/);
     expect(asked.problems.join(" ")).toMatch(/source_quote is missing/);
-    expect(calls.filter((call) => call.purpose === "gap-critic")).toHaveLength(3);
+    const critics = calls.filter((call) => call.purpose === "gap-critic");
+    expect(critics.length).toBeGreaterThanOrEqual(1);
+    expect(critics.length).toBeLessThanOrEqual(3);
 
     const judge = calls.filter((call) => call.purpose === "gap-judge");
     expect(judge).toHaveLength(1);
+    expect(calls.indexOf(judge[0]!)).toBeGreaterThan(calls.indexOf(critics.at(-1)!));
     expect(judge[0]!.body!.plan_gaps).toContainEqual(expect.objectContaining({ id: planGapId }));
 
     expect(output.mode).toBe("llm");

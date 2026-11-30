@@ -244,7 +244,7 @@ export function matchedCriticGain(first: CriticObservation[], last: CriticObserv
 /**
  * The loop every agentic stage shares. Stages supply the three roles; the kernel
  * supplies routing, the worked examples that precede the first proposal, the
- * fixed number of exchanges, and a trace with every round in it.
+ * exchange limit, and a trace of the rounds that ran.
  */
 export async function runAgenticCycle<C>(
   ctx: ModuleContext,
@@ -351,10 +351,9 @@ export async function runAgenticCycle<C>(
 
     // The last allowed revision changed the candidate set, so collect direct
     // evidence for the final values without allowing a fourth revision.
-    // The checked-in client-demo recording ends at the third reviser response.
-    // Replay deliberately preserves that historical dialogue; live and record
-    // runs still collect final-revision evidence before judging.
-    if (round === PROPOSER_CRITIC_EXCHANGES && ctx.route.demo?.mode !== "replay") {
+    // Only historical recordings end at the third reviser without final evidence.
+    const demo = ctx.route.demo;
+    if (round === PROPOSER_CRITIC_EXCHANGES && (demo?.mode !== "replay" || demo.final_revision_critique)) {
       const finalRawCritiques = await ctx.run.step(
         `round${round}:critic-final`,
         () => cycle.critic(candidates, round),
@@ -369,9 +368,13 @@ export async function runAgenticCycle<C>(
     }
   }
 
-  const surviving = new Set(candidates.map((candidate) => cycle.subjectOf(candidate)));
-  const judgeCritiques = critiques.filter((critique) => candidates.some(
-    (candidate) => cycle.subjectOf(candidate) === critique.subject && candidateRevision(candidate) === critique.revision,
+  const judgeCandidates = candidates.map((candidate) => ({
+    subject: cycle.subjectOf(candidate),
+    revision: candidateRevision(candidate),
+  }));
+  const surviving = new Set(judgeCandidates.map((candidate) => candidate.subject));
+  const judgeCritiques = critiques.filter((critique) => judgeCandidates.some(
+    (candidate) => candidate.subject === critique.subject && candidate.revision === critique.revision,
   ));
   const withdrawn = [...lastCritiqueBySubject.values()]
     .filter((critique) => !surviving.has(critique.subject))
@@ -385,6 +388,10 @@ export async function runAgenticCycle<C>(
   if (withdrawn.length > 0) {
     ctx.run.note("withdrawn-in-dialogue", withdrawn, `${withdrawn.length} candidate(s) never reached the judge`);
   }
+  ctx.run.note("judge:evidence", {
+    candidates: judgeCandidates,
+    critiques: judgeCritiques.map(({ subject, revision }) => ({ subject, revision })),
+  });
   const judged = await ctx.run.step(
     "judge",
     () => cycle.judge({ candidates, critiques: judgeCritiques }),

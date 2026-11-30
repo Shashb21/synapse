@@ -70,7 +70,7 @@ export function buildDemoRecording(rows: DemoRecordingRow[], interval: Recording
   }
   if (!calls.size) throw new Error("The recording run contains no exportable Velmara calls.");
   return {
-    version: 3, fixture: VELMARA_DEMO_FIXTURE, recorded_at: recordedAt,
+    version: 3, fixture: VELMARA_DEMO_FIXTURE, recorded_at: recordedAt, final_revision_critique: true,
     capture: { recording_id: interval.recordingId, started_at: interval.startedAt, ended_at: interval.endedAt },
     calls: [...calls.values()],
   };

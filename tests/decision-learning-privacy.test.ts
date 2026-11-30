@@ -109,7 +109,10 @@ describe("request-scoped exclusions at the agentic boundary", () => {
       critic: () => [{ subject: "candidate", verdict: "keep", note: "keep", score: 90 }],
       judge: ({ candidates }) => candidates.map(candidate => ({ candidate, subject: candidate.id, verdict: "accept", note: "accept", score: 90 })),
     }, { kinds: ["gap_suggestion"], text: "corneal population" }));
-    expect(hints).toHaveLength(4); expect(hints.join(" ")).not.toContain(id);
+    // A keep-all critique may end the dialogue after the first proposal, so
+    // the privacy assertion must not require the historical four proposer
+    // calls. The call that did run still must not receive the held-out ID.
+    expect(hints.length).toBeGreaterThanOrEqual(1); expect(hints.join(" ")).not.toContain(id);
     expect(recorder.steps().find(step => step.name === "learning:worked-examples")?.data).toEqual({ used: [] });
     expect((await similarExamples({ stage: "S2", workspace_id: ws.id, text: "corneal population" })).map(row => row.id)).toContain(id);
   });

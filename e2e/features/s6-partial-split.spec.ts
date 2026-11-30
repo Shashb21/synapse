@@ -3,7 +3,7 @@ import { fillNameIfAsked } from "../support/session";
 import {
   consolidate,
   expectRouteIsHonest,
-  expectThreeExchanges,
+  expectAgenticExchanges,
   firstPartialGap,
   runRecord,
   runStage,
@@ -52,7 +52,7 @@ test.describe("S6 partial gap split", () => {
     await expect(page.getByRole("button", { name: /^partially addressed \(/i })).toBeVisible();
   });
 
-  test("proposes the addressed slice and the open leftover through three exchanges", async ({ request }) => {
+  test("reviews the addressed slice and the open leftover", async ({ request }) => {
     const partial = await firstPartialGap(request);
     const result = await runStage<SplitOutput>(request, "S6", { gap_id: partial!.gap_id });
     expect(result.output.proposal).toBeTruthy();
@@ -62,7 +62,7 @@ test.describe("S6 partial gap split", () => {
     expect(proposal.open_name.toLowerCase()).not.toBe(proposal.addressed_name.toLowerCase());
     expect(proposal.rationale.length).toBeGreaterThan(0);
 
-    const { run } = await expectThreeExchanges(request, result.run_id);
+    const { run } = await expectAgenticExchanges(request, result.run_id);
     expectRouteIsHonest(run);
   });
 

@@ -151,8 +151,14 @@ describe('isolated full-stage evaluation and atomic promotion', () => {
             expect(await withEvaluationIsolation(liveContents)).toEqual(before);
             expect(await withEvaluationIsolation(legacyMarker)).toBeNull();
             expect(await activeRevisionPointer(f.ws.id, 'S8')).toEqual({ revision_id: null, generation: 0 });
-            expect(calls.filter(c => c.purpose === 'priority-critic')).toHaveLength(54);
-            expect(calls.some(c => c.system.includes('Candidate instruction'))).toBe(true);
+            const priorityCritics = calls.filter(c => c.purpose === 'priority-critic');
+            expect(priorityCritics).toHaveLength(f.revision.heldout_ids.length * 6);
+            // Candidate instructions are scoped to the authoring proposer;
+            // the critic remains an independent evaluator in both arms.
+            expect(priorityCritics.every(c => !c.system.includes('Candidate instruction'))).toBe(true);
+            const suggesters = calls.filter(c => c.purpose === 'priority-suggester');
+            expect(suggesters.filter(c => c.system.includes('Candidate instruction'))).toHaveLength(suggesters.length / 2);
+            expect(suggesters.filter(c => !c.system.includes('Candidate instruction'))).toHaveLength(suggesters.length / 2);
             expect(result.allowed_example_ids.some(id => f.revision.heldout_ids.includes(id))).toBe(false);
             await expect(sharedDb().execute(sql `update prompt_revision_evaluations set evidence='{}' where id=${result.id}`)).rejects.toThrow();
             await expect(evaluatePromptRevision({ revision_id: f.revision.id, workspace_id: 'foreign', actor })).rejects.toThrow('Unknown');
@@ -170,7 +176,11 @@ describe('isolated full-stage evaluation and atomic promotion', () => {
             calls.length = 0;
             await runStage({ stage: 'S8', workspace_id: f.ws.id, input: { dry_run: true }, actor, role: 'medical_affairs' });
             expect(calls.length).toBeGreaterThan(0);
-            expect(calls.every(c => c.system.includes('Candidate instruction'))).toBe(true);
+            const candidateAuthoringCalls = calls.filter(c => c.purpose === 'priority-suggester');
+            const independentEvaluationCalls = calls.filter(c => c.purpose === 'priority-critic');
+            expect(candidateAuthoringCalls.length).toBeGreaterThan(0);
+            expect(candidateAuthoringCalls.every(c => c.system.includes('Candidate instruction'))).toBe(true);
+            expect(independentEvaluationCalls.every(c => !c.system.includes('Candidate instruction'))).toBe(true);
             expect(await rollbackPromptRevision({ stage: 'S8', expected_active_id: f.revision.id, actor })).toBeNull();
             calls.length = 0;
             await runStage({ stage: 'S8', workspace_id: f.ws.id, input: { dry_run: true }, actor, role: 'medical_affairs' });

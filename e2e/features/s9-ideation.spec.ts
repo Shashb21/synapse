@@ -5,7 +5,7 @@ import {
   consolidate,
   evalValue,
   expectRouteIsHonest,
-  expectThreeExchanges,
+  expectAgenticExchanges,
   firstOpenGap,
   planAction,
   planActionExpectingError,
@@ -87,11 +87,11 @@ test.describe("S9 tactics ideation", () => {
     }
   });
 
-  test("designs each proposal through three proposer↔critic exchanges", async ({ request }) => {
+  test("reviews each design proposal before the judge", async ({ request }) => {
     const result = await runStage<IdeationOutput>(request, "S9", { per_gap: 2, dry_run: true });
-    const { run } = await expectThreeExchanges(request, result.run_id);
+    const { run, rounds } = await expectAgenticExchanges(request, result.run_id);
     expectRouteIsHonest(run);
-    expect(evalValue(result, "exchanges")).toBe(3);
+    expect(evalValue(result, "exchanges")).toBe(rounds.length);
   });
 
   test("every proposal is a runnable design, not a restated gap", async ({ request }) => {

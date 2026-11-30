@@ -3,7 +3,7 @@ import { SOURCE_FILES_DDL } from "@/modules/stages/s0-upload/schema";
 import { PARSED_DOCUMENTS_DDL } from "@/modules/stages/s1-parse/schema";
 import { stageWrite } from "@/modules/kernel/stage-publication";
 import { quotedRepair, repairText, repairUserMessage, type RepairMessage } from "@/modules/kernel/repair-guidance";
-import { extractionSections, promptBlockId, quotedBlock, reconcileSections, proposeSections, reviseSection, sourceBlockId, usesExtractionHandles, type ExtractionSection } from "../extraction-sections";
+import { extractionCriticEvidence, extractionSections, promptBlockId, quotedBlock, reconcileSections, proposeSections, reviseSection, sourceBlockId, usesExtractionHandles, type ExtractionSection } from "../extraction-sections";
 import { sourcesForStage, goldMetaForSource } from "@/modules/eval-gold/velmara-curated";
 import { desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
@@ -433,6 +433,7 @@ async function reviewWithModel(
   args: {
     candidates: GapCandidate[];
     documents: Map<string, ParsedDocumentRecord>;
+    sectionFor: (candidate: GapCandidate) => ExtractionSection | undefined;
     planGaps: PlanGap[];
     hints: string;
     round: number;
@@ -459,9 +460,6 @@ async function reviewWithModel(
           candidates: missing.map((id) => {
             const candidate = byId.get(id)!;
             const document = args.documents.get(candidate.document_id);
-            const sourceBlock = candidate.block_id
-              ? document?.blocks.find((block) => block.id === candidate.block_id)
-              : undefined;
             return {
               subject: id,
               source_document: document ? titleOf(document) : candidate.source_id,
@@ -470,13 +468,12 @@ async function reviewWithModel(
               statement: candidate.statement,
               domain: candidate.domain,
               source_quote: candidate.source_quote,
-              review_criteria: ctx.route.demo?.mode === "replay" ? undefined : GAP_CRITIC_CRITERIA,
-              source_block: ctx.route.demo?.mode === "replay" || !sourceBlock ? undefined : {
-                id: sourceBlock.id,
-                heading: sourceBlock.heading,
-                location: sourceBlock.location,
-                text: sourceBlock.text.slice(0, CRITIC_SOURCE_BLOCK_LIMIT),
-              },
+              // Demo recordings must retain the same prompt contract when they
+              // are captured and replayed. Exclude live-only review context for
+              // every demo execution mode, not only playback.
+              review_criteria: ctx.route.demo ? undefined : GAP_CRITIC_CRITERIA,
+              source_block: ctx.route.demo ? undefined
+                : extractionCriticEvidence(document, args.sectionFor(candidate), candidate, CRITIC_SOURCE_BLOCK_LIMIT),
             };
           }),
         }),
@@ -717,9 +714,11 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
     const documentById = new Map(documents.map((document) => [document.id, document]));
     const sectionsByDocument = new Map(documents.map(document => [document.id, [] as ExtractionSection[]]));
     for (const section of sections) sectionsByDocument.get(section.document.id)!.push(section);
+    const sectionFor = (candidate: GapCandidate) =>
+      candidate.source_section ? sectionsByDocument.get(candidate.document_id)?.[candidate.source_section - 1] : undefined;
     const ground = (candidate: GapCandidate): GapCandidate => {
       const documentBlocks = documentById.get(candidate.document_id)?.blocks ?? [];
-      const section = candidate.source_section ? sectionsByDocument.get(candidate.document_id)?.[candidate.source_section - 1] : undefined;
+      const section = sectionFor(candidate);
       if (ctx.execution_scope === "development") {
         return section
           ? { ...candidate, block_id: quotedBlock(section.blocks, candidate.source_quote, candidate.proposed_block_id) }
@@ -797,6 +796,7 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
         const reviews = await reviewWithModel(ctx, {
           candidates,
           documents: documentById,
+          sectionFor,
           planGaps,
           hints: reviewerHints,
           round,

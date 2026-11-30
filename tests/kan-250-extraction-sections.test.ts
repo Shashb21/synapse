@@ -5,7 +5,7 @@ import type { DevelopmentDocument } from "@/modules/development/schema";
 import { executeDevelopmentSection } from "@/modules/development/stage-execution";
 import type { JsonCompletion, RunHandle } from "@/modules/kernel/contracts";
 import * as llm from "@/modules/kernel/llm";
-import { EXTRACTION_SOURCE_LIMIT, extractionSections } from "@/modules/stages/extraction-sections";
+import { EXTRACTION_SOURCE_LIMIT, extractionSections, quotedSourceExcerpt } from "@/modules/stages/extraction-sections";
 import type { ParsedDocumentRecord } from "@/modules/stages/s1-parse/module";
 
 const early = "The fictional North study tracks an unanswered safety question.";
@@ -40,6 +40,23 @@ beforeEach(() => vi.spyOn(llm, "isTestStub").mockReturnValue(false));
 afterEach(() => vi.restoreAllMocks());
 
 describe("complete gap and tactic extraction", () => {
+  it.each(["the Study [A] met its endpoint", "THE STUDY [A]   MET ITS ENDPOINT"])(
+    "keeps source context around a late quotation, including normalized matches: %s", quote => {
+      const passage = "It is false that the Study [A] met its endpoint in this cohort.";
+      const source = "x".repeat(2_000) + passage + "y".repeat(2_000);
+      const excerpt = quotedSourceExcerpt(source, quote, 100);
+      expect(excerpt).toContain(passage);
+      expect(source).toContain(excerpt);
+      expect(excerpt.length).toBeLessThanOrEqual(100);
+    },
+  );
+
+  it("starts an oversized quotation at its source and bounds a missing quotation's fallback", () => {
+    const quote = "Late finding: " + "y".repeat(2_000);
+    expect(quotedSourceExcerpt("x".repeat(2_000) + quote, quote, 100)).toBe(quote.slice(0, 100));
+    expect(quotedSourceExcerpt("abcdef", "a quote that is not present", 3)).toBe("abc");
+  });
+
   it("covers every character of oversized blocks and headings with bounded sections", () => {
     const blocks = [
       { id: "b1", heading: "h".repeat(42_000), text: "a".repeat(83_000) },
@@ -104,11 +121,15 @@ describe("complete gap and tactic extraction", () => {
             return { id: row.id, ...finding(section, quote) };
           }) };
         }
-        expect(request.user).not.toContain(filler);
         if (request.role === "critic") {
+          for (const row of body.candidates) {
+            expect(row.source_block.text.length).toBeLessThanOrEqual(1_600);
+            expect(row.source_block.text).toContain(row.source_quote);
+          }
           return { [isGap ? "critiques" : "reviews"]: body.candidates.map((row: { subject?: string; id?: string }) =>
             ({ ...row, confidence: 80, note: "Check the source wording.", verdict: "revise" })) };
         }
+        expect(request.user).not.toContain(filler);
         const decisions: { subject?: string; id?: string; decide?: boolean }[] = isGap ? body.candidates : body.decide;
         return { decisions: decisions.filter(row => row.decide !== false).map(row =>
           ({ ...row, match: "new", target_tactic_id: null, verdict: "accept", confidence: 82, reason: "Supported by this fictional source." })) };
@@ -140,6 +161,39 @@ describe("complete gap and tactic extraction", () => {
       expect(result.candidates.map(row => row.block_id)).toEqual(["two", null]);
       const projected = isGap ? result.local_state.needs : result.local_state.tactics;
       expect(projected.map(row => row.block_id)).toEqual(["fiction:two", null]);
+    });
+
+    it(`${section} reviews the cited occurrence from the grounded section`, async () => {
+      const snapshot = source();
+      const earlierContext = "An earlier site reported:";
+      const laterContext = "A later site independently reported:";
+      snapshot.parsed = { blocks: [{
+        id: "repeated", heading: "Regional reports", location: "1",
+        text: `${earlierContext} ${early}\n${"x".repeat(EXTRACTION_SOURCE_LIMIT + 100)}\n${laterContext} ${early}`,
+      }] };
+      snapshot.parsed_sha256 = sha256(canonicalParsedJson(snapshot.parsed));
+      let reviewed = false;
+      const complete: JsonCompletion = async request => {
+        if (request.role === "proposer") {
+          return { [list]: request.user.includes(laterContext) ? [finding(section, early)] : [] };
+        }
+        const body = JSON.parse(request.user);
+        if (request.role === "critic") {
+          const [row] = body.candidates;
+          expect(row.source_block.text).toContain(`${laterContext} ${early}`);
+          expect(row.source_block.text).not.toContain(earlierContext);
+          expect(row.source_block.text.length).toBeLessThanOrEqual(1_600);
+          reviewed = true;
+          return { [isGap ? "critiques" : "reviews"]: [{ ...row, confidence: 80, note: "Supported.", verdict: "keep" }] };
+        }
+        expect(request.role).toBe("internal_judge");
+        return { decisions: (isGap ? body.candidates : body.decide).map((row: object) =>
+          ({ ...row, match: "new", target_tactic_id: null, verdict: "accept", confidence: 82, reason: "Supported by the regional report." })) };
+      };
+      const result = await executeDevelopmentSection({ section, mode: "standard", sources: [snapshot], prerequisites: {}, recorder, complete });
+      expect(reviewed).toBe(true);
+      expect(result.candidates).toHaveLength(1);
+      expect(result.candidates[0]).toMatchObject({ source_quote: early, block_id: "repeated" });
     });
 
     it(`${section} repairs an incomplete late proposal using its own section during single pass`, async () => {

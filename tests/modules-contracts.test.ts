@@ -18,6 +18,7 @@ import {
   type JudgedCandidate,
 } from "@/modules/kernel/agentic";
 import { RunRecorder } from "@/modules/kernel/observability";
+import { evidenceHash } from "@/modules/kernel/decision-replay";
 import { canPrompt, DEFAULT_FALLBACKS, DEFAULT_PROVIDER_ID, resolveRoute } from "@/modules/kernel/routing";
 import { WORKED_EXAMPLES_FRAMING, workedExamplesAsPrompt } from "@/modules/kernel/decision-examples";
 import { compositeScore } from "@/modules/kernel/baselines";
@@ -220,6 +221,7 @@ describe("the locked agentic loop", () => {
       "round1:proposer-revise",
       "round2:critic",
       "withdrawn-in-dialogue",
+      "judge:evidence",
       "judge",
       "exchanges",
     ]);
@@ -327,6 +329,14 @@ describe("the locked agentic loop", () => {
     expect(outcome.rounds).toHaveLength(PROPOSER_CRITIC_EXCHANGES);
     expect(outcome.critiques).toMatchObject([{ note: "revision-4", score: 95 }]);
     expect(outcome.judged[0]!.note).toBe("revision-4");
+    const finalRevision = { subject: "candidate", revision: evidenceHash({ id: "candidate", text: "revision-4" }) };
+    expect(recorder.steps().find(step => step.name === "judge:evidence")?.data).toEqual({
+      candidates: [finalRevision],
+      critiques: [finalRevision],
+    });
+    expect(recorder.steps().find(step => step.name === "round3:critic-final")?.data).toEqual([
+      { subject: "candidate", verdict: "keep", note: "revision-4", score: 95 },
+    ]);
   });
 
   it("preserves the checked-in demo dialogue without a fourth critic request", async () => {

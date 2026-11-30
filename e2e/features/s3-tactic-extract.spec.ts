@@ -8,7 +8,7 @@ import {
   clickRunStage,
   evalValue,
   expectRouteIsHonest,
-  expectThreeExchanges,
+  expectAgenticExchanges,
   runRecord,
   runStage,
   seedParsed,
@@ -36,11 +36,10 @@ test.describe("S3 tactic extraction", () => {
     expectRouteIsHonest(run);
   });
 
-  test("debates three proposer↔critic exchanges before the judge", async ({ request }) => {
+  test("reviews tactic candidates before the judge", async ({ request }) => {
     const result = await runStage<TacticExtractOutput>(request, "S3", { dry_run: true });
-    const { rounds } = await expectThreeExchanges(request, result.run_id);
-    expect(rounds).toHaveLength(3);
-    expect(evalValue(result, "exchanges")).toBe(3);
+    const { rounds } = await expectAgenticExchanges(request, result.run_id);
+    expect(evalValue(result, "exchanges")).toBe(rounds.length);
   });
 
   test("puts real inventory in the library, with its status and quote", async ({ page, request }) => {

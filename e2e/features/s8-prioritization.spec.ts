@@ -6,7 +6,7 @@ import {
   controlActionExpectingError,
   evalValue,
   expectRouteIsHonest,
-  expectThreeExchanges,
+  expectAgenticExchanges,
   firstOpenGap,
   iegpAction,
   planAction,
@@ -43,7 +43,7 @@ test.describe("S8 prioritization matrix", () => {
     },
   });
 
-  test("suggests a band per open gap on the configured axes, through three exchanges", async ({ request }) => {
+  test("reviews a suggested band per open gap on the configured axes", async ({ request }) => {
     const result = await runStage<PrioritizationOutput>(request, "S8");
     expect(result.output.placements.length).toBeGreaterThan(0);
     expect(result.output.axes.length).toBeGreaterThanOrEqual(2);
@@ -56,9 +56,9 @@ test.describe("S8 prioritization matrix", () => {
       expect(placement.rationale.length).toBeGreaterThan(0);
       expect(["high", "medium", "low"]).toContain(placement.suggested_band);
     }
-    const { run } = await expectThreeExchanges(request, result.run_id);
+    const { run, rounds } = await expectAgenticExchanges(request, result.run_id);
     expectRouteIsHonest(run);
-    expect(evalValue(result, "exchanges")).toBe(3);
+    expect(evalValue(result, "exchanges")).toBe(rounds.length);
   });
 
   test("plots the gaps as cards on the matrix, not as a list", async ({ page, request }) => {

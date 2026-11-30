@@ -186,7 +186,7 @@ describe('KAN-202 Standard production dialogue', () => {
   it.each([
     ['gap_extraction', ['proposer', 'critic', 'reviser', 'critic', 'internal_judge']],
     ['tactic_extraction', ['proposer', 'critic', 'reviser', 'internal_judge']],
-    ['matching_coverage', ['proposer', 'critic', 'reviser', 'critic', 'internal_judge']],
+    ['matching_coverage', ['proposer', 'critic', 'reviser', 'internal_judge']],
     ['partial_splitting', ['proposer', 'critic', 'reviser', 'internal_judge']],
   ] as const)('early-stops dialogue but runs the final judge after final evidence for %s', async (section, roles) => {
     const prerequisites = section === 'matching_coverage' ? await extracted() : section === 'partial_splitting' ? { matching_coverage: await mapped() } : {};

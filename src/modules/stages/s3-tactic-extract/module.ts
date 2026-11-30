@@ -3,7 +3,7 @@ import { SOURCE_FILES_DDL } from "@/modules/stages/s0-upload/schema";
 import { PARSED_DOCUMENTS_DDL } from "@/modules/stages/s1-parse/schema";
 import { stageWrite } from "@/modules/kernel/stage-publication";
 import { quotedRepair, repairText, repairUserMessage, type RepairMessage } from "@/modules/kernel/repair-guidance";
-import { extractionSections, promptBlockId, quotedBlock, reconcileSections, proposeSections, reviseSection, sourceBlockId, usesExtractionHandles, type ExtractionSection } from "../extraction-sections";
+import { extractionCriticEvidence, extractionSections, promptBlockId, quotedBlock, reconcileSections, proposeSections, reviseSection, sourceBlockId, usesExtractionHandles, type ExtractionSection } from "../extraction-sections";
 import { sourcesForStage, goldMetaForSource } from "@/modules/eval-gold/velmara-curated";
 import { desc, inArray, sql } from "drizzle-orm";
 import { tactics } from "@/lib/iegp/schema";
@@ -442,8 +442,10 @@ async function llmReviews(
         source: candidate.source_id,
         problem: args.problems.get(candidate.id),
         ...args.fieldsFor(candidate),
-        review_criteria: ctx.route.demo?.mode === "replay" ? undefined : TACTIC_CRITIC_CRITERIA,
-        source_block: ctx.route.demo?.mode === "replay" ? undefined : args.sourceEvidenceFor(candidate),
+        // A demo recording and its playback must issue identical requests.
+        // Keep the richer evidence prompt for ordinary routed executions only.
+        review_criteria: ctx.route.demo ? undefined : TACTIC_CRITIC_CRITERIA,
+        source_block: ctx.route.demo ? undefined : args.sourceEvidenceFor(candidate),
       })),
     }),
     purpose: "tactic-critic",
@@ -625,19 +627,17 @@ export const tacticExtractModule: SynapseModule<TacticExtractInput, TacticExtrac
 
     const stableHandles = usesExtractionHandles(ctx);
     const sections = isTestStub() ? [] : documents.flatMap(document => extractionSections(document, stableHandles));
-    const fieldsFor = (candidate: TacticCandidate) => tacticFields(candidate, stableHandles
-      ? sections.find(section => section.document.id === candidate.document_id && section.number === candidate.source_section)
-      : undefined);
     const documentById = new Map(documents.map((document) => [document.id, document]));
-    const sourceEvidenceFor = (candidate: TacticCandidate) => {
-      const block = candidate.block_id ? documentById.get(candidate.document_id)?.blocks.find(row => row.id === candidate.block_id) : undefined;
-      return block ? { id: block.id, heading: block.heading, location: block.location, text: block.text.slice(0, CRITIC_SOURCE_BLOCK_LIMIT) } : undefined;
-    };
     const sectionsByDocument = new Map(documents.map(document => [document.id, [] as ExtractionSection[]]));
     for (const section of sections) sectionsByDocument.get(section.document.id)!.push(section);
+    const sectionFor = (candidate: TacticCandidate) =>
+      candidate.source_section ? sectionsByDocument.get(candidate.document_id)?.[candidate.source_section - 1] : undefined;
+    const fieldsFor = (candidate: TacticCandidate) => tacticFields(candidate, stableHandles ? sectionFor(candidate) : undefined);
+    const sourceEvidenceFor = (candidate: TacticCandidate) =>
+      extractionCriticEvidence(documentById.get(candidate.document_id), sectionFor(candidate), candidate, CRITIC_SOURCE_BLOCK_LIMIT);
     const ground = (candidate: TacticCandidate): TacticCandidate => {
       const documentBlocks = documentById.get(candidate.document_id)?.blocks ?? [];
-      const section = candidate.source_section ? sectionsByDocument.get(candidate.document_id)?.[candidate.source_section - 1] : undefined;
+      const section = sectionFor(candidate);
       if (ctx.execution_scope === "development") {
         return section
           ? { ...candidate, block_id: quotedBlock(section.blocks, candidate.source_quote, candidate.proposed_block_id) }

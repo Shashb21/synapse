@@ -3,7 +3,7 @@ import {
   clickRunStage,
   evalValue,
   expectRouteIsHonest,
-  expectThreeExchanges,
+  expectAgenticExchanges,
   runStage,
   runStageExpectingError,
   seedParsed,
@@ -33,11 +33,11 @@ test.describe("S4 LLM mapping table", () => {
     expectRouteIsHonest(run);
   });
 
-  test("debates three proposer↔critic exchanges before the judge", async ({ request }) => {
+  test("reviews mapping candidates before the judge", async ({ request }) => {
     const result = await runStage<MappingOutput>(request, "S4", { dry_run: true });
-    const { rounds } = await expectThreeExchanges(request, result.run_id);
-    expect(rounds[2]!.out).toBeLessThanOrEqual(rounds[0]!.in);
-    expect(evalValue(result, "exchanges")).toBe(3);
+    const { rounds } = await expectAgenticExchanges(request, result.run_id);
+    expect(rounds.at(-1)!.out).toBeLessThanOrEqual(rounds[0]!.in);
+    expect(evalValue(result, "exchanges")).toBe(rounds.length);
   });
 
   test("one row per gap with rationale", async ({ page, request }) => {

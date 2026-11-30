@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildDemoRecording, recordingInterval, type DemoRecordingRow } from "@/lib/demo/recording-export";
-import { DemoReplayMissError, recordedCallFrom, replayReply, type Recording, type ReplayRequest } from "@/lib/demo/replay";
+import { DemoReplayMissError, recordedCallFrom, replayExecutionFor, replayReply, type Recording, type ReplayRequest } from "@/lib/demo/replay";
 import { VELMARA_DEMO_FIXTURE } from "@/lib/demo/replay-provider";
 import { buildClientDemoWorkspace } from "@/lib/iegp/blank";
 import * as store from "@/lib/iegp/store";
@@ -45,7 +45,7 @@ function documents(reset: boolean): ParsedDocumentRecord[] {
   }));
 }
 
-function context(stage: Stage, docs: ParsedDocumentRecord[], mode: "record" | "replay", complete: ModuleContext["complete"]): ModuleContext {
+function context(stage: Stage, docs: ParsedDocumentRecord[], mode: "record" | "replay", complete: ModuleContext["complete"], recording?: Recording): ModuleContext {
   return {
     workspace_id: workspaceId, actor: { name: "Presenter", function: "medical_affairs" }, role: "medical_affairs", ai: true,
     run: { id: "scripted-run", step: async (_name, fn) => fn(), note: () => {}, steps: () => [] },
@@ -53,7 +53,7 @@ function context(stage: Stage, docs: ParsedDocumentRecord[], mode: "record" | "r
       stage, provider_id: mode === "record" ? "scripted" : "demo-replay", provider_label: mode, model: mode,
       auth: mode === "record" ? "api_key" : "none", connected: true,
       params: { temperature: 0, max_tokens: 16000 }, fallbacks: [], degraded: false, reason: null,
-      demo: { workspace_id: workspaceId, fixture: VELMARA_DEMO_FIXTURE, ...(mode === "record" ? { mode, recording_id: recordingId } : { mode }) },
+      demo: mode === "record" ? { workspace_id: workspaceId, fixture: VELMARA_DEMO_FIXTURE, mode, recording_id: recordingId } : replayExecutionFor(workspaceId, recording),
     },
     replay: { evaluation: false, input: {}, facts: { documents: docs, state: { ...state, blocks: docs.flatMap(doc => doc.blocks) } }, module_id: "scripted", module_version: "1", prompt_version: "v1.0-baseline" },
     complete,
@@ -63,7 +63,7 @@ function context(stage: Stage, docs: ParsedDocumentRecord[], mode: "record" | "r
 type Request = Parameters<ModuleContext["complete"]>[0];
 type Candidate = { id: string; subject: string; name: string; source_quote: string; block_id: string | null };
 
-function answer(stage: Stage, request: Request) {
+function answer(stage: Stage, request: Request, revisionNumber?: number) {
   const gap = stage === "S2";
   const field = gap ? "gaps" : "tactics";
   const finding = (name: string, block_id?: string) => ({
@@ -97,7 +97,7 @@ function answer(stage: Stage, request: Request) {
     }
     expect(row.id).toMatch(/-LT?001-W2$/);
     expect(gap ? row.block_id : row.previous.block_id).toBe("block-3");
-    return { [field]: [{ id: row.id, ...finding("Second passage") }] };
+    return { [field]: [{ id: row.id, ...finding(revisionNumber ? `Second passage revision ${revisionNumber}` : "Second passage") }] };
   }
   const candidates: Candidate[] = gap || request.role === "critic" ? body.candidates : body.decide;
   if (!gap) {
@@ -109,7 +109,7 @@ function answer(stage: Stage, request: Request) {
   if (request.role === "critic") return {
     [gap ? "critiques" : "reviews"]: candidates.map(row => ({
       [gap ? "subject" : "id"]: gap ? row.subject : row.id,
-      verdict: String(body.exchange).startsWith("1 ") && row.name === "Second passage" ? "revise" : "keep",
+      verdict: (revisionNumber !== undefined ? row.name.startsWith("Second passage") : String(body.exchange).startsWith("1 ") && row.name === "Second passage") ? "revise" : "keep",
       confidence: 90, note: hint,
     })),
   };
@@ -125,7 +125,7 @@ afterEach(() => {
 });
 
 describe("KAN-263 extraction capture and reset replay", () => {
-  it.each(["S2", "S3"] as const)("%s replays its early-stop extraction dialogue and supplies real block IDs to persistence", async stage => {
+  it.each([["S2", false], ["S3", false], ["S2", true], ["S3", true]] as const)("%s replays extraction with three changed revisions=%s and supplies real block IDs to persistence", async (stage, changeEveryRound) => {
     vi.stubEnv("SYNAPSE_TEST_STUB_LLM", "0");
     const insert = vi.fn().mockResolvedValue(undefined);
     vi.spyOn(database, "db").mockReturnValue({
@@ -143,8 +143,10 @@ describe("KAN-263 extraction capture and reset replay", () => {
     });
     const extractor = stageModules[stage];
     const rows: DemoRecordingRow[] = [];
+    let revisions = 0;
     const script: ModuleContext["complete"] = async request => {
-      const result = answer(stage, request);
+      if (request.role === "reviser") revisions++;
+      const result = answer(stage, request, changeEveryRound ? revisions : undefined);
       rows.push({
         stage, purpose: request.purpose, system_prompt: request.system, user_prompt: request.user, reply: JSON.stringify(result),
         workspace_id: workspaceId, demo_fixture: VELMARA_DEMO_FIXTURE, demo_recording_id: recordingId,
@@ -155,9 +157,8 @@ describe("KAN-263 extraction capture and reset replay", () => {
     await extractor.run({ dry_run: false }, context(stage, documents(false), "record", script));
     const fixture = buildDemoRecording(rows, interval, "2026-11-25T00:11:00Z");
     const purposes = rows.map(call => call.purpose);
-    // The scripted critic keeps the first candidates, so no extra exchanges
-    // are useful. The final judge remains recorded and replayed.
-    expect(purposes.filter(purpose => purpose.endsWith("-critic"))).toHaveLength(1);
+    expect(purposes.filter(purpose => purpose.endsWith("-critic"))).toHaveLength(changeEveryRound ? 4 : 1);
+    if (changeEveryRound) expect(revisions).toBe(3);
     const judge = stage === "S3" ? "tactic-judge" : "gap-judge";
     expect(purposes.some(purpose => purpose.startsWith(judge))).toBe(true);
     expect(rows[0]!.user_prompt).toContain("Original [block_id=SRC-021-B01] [block_id=block-1]");
@@ -174,7 +175,7 @@ describe("KAN-263 extraction capture and reset replay", () => {
       replayRequests.push({ stage, ...request });
       return JSON.parse(replayReply({ stage, ...request }, fixture));
     };
-    const replayed = await extractor.run({ dry_run: false }, context(stage, reset, "replay", play));
+    const replayed = await extractor.run({ dry_run: false }, context(stage, reset, "replay", play, fixture));
     expect(replayRequests).toHaveLength(rows.length);
     const content = (user: string) => user.replace(/^Source: SRC-\d+\n\n/, "");
     expect(replayRequests.filter(({ user }) => !user.startsWith("{")).map(({ user }) => content(user)))
@@ -201,9 +202,17 @@ describe("KAN-263 extraction capture and reset replay", () => {
       ? args.needs.map(row => [row.id, row.provenance?.block_id])
       : args.tactics.map(row => [row.id, row.block_id]))).toEqual(expected);
 
+    if (changeEveryRound) {
+      const finalCritic = rows.filter(row => row.purpose.endsWith("-critic")).at(-1)!;
+      const incomplete = buildDemoRecording(rows.filter(row => row !== finalCritic), interval, "2026-11-25T00:11:00Z");
+      const playIncomplete: ModuleContext["complete"] = async request => JSON.parse(replayReply({ stage, ...request }, incomplete));
+      await expect(extractor.run({ dry_run: true }, context(stage, reset, "replay", playIncomplete, incomplete)))
+        .rejects.toMatchObject({ code: "demo_replay_miss" });
+    }
+
     const changed = documents(true);
     changed[0]!.blocks[0]!.text = changed[0]!.blocks[0]!.text.replace(authoredLine, authoredLine.replace("SRC-021", "SRC-121"));
-    await expect(extractor.run({ dry_run: false }, context(stage, changed, "replay", play))).rejects.toMatchObject({ code: "demo_replay_miss" });
+    await expect(extractor.run({ dry_run: false }, context(stage, changed, "replay", play, fixture))).rejects.toMatchObject({ code: "demo_replay_miss" });
     const critic = replayRequests.find(request => request.purpose.endsWith("-critic"))!;
     expect(() => replayReply({ ...critic, user: critic.user.replace(quote, quote.replace("SRC-021", "SRC-121")) }, fixture))
       .toThrow(DemoReplayMissError);

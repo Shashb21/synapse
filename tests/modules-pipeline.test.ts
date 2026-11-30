@@ -30,6 +30,7 @@ import type { PrioritizationOutput } from "@/modules/stages/s8-prioritization/mo
 import type { TacticExtractOutput } from "@/modules/stages/s3-tactic-extract/module";
 import type { TimelineOutput } from "@/modules/stages/s10-timeline/module";
 import type { UploadOutput } from "@/modules/stages/s0-upload/module";
+import { evidenceHash } from "@/modules/kernel/decision-replay";
 
 const ACTOR = { name: "Contract Test", function: "medical_affairs" as const };
 const LEAD = { actor: ACTOR, role: "medical_affairs" as const };
@@ -321,39 +322,51 @@ describe("modular pipeline, S0 to S10", () => {
     expect(evalRuns.length).toBeGreaterThan(0);
   }, 60_000);
 
-  it("gives every agentic stage three proposer↔critic exchanges before its judge", async () => {
+  it("records one to three exchanges and sends revision-matched evidence to the judge", async () => {
     const runs = await listRuns({ limit: 200 });
     for (const stage of ["S2", "S3", "S4", "S8", "S9"] as const) {
       const record = runs.find((candidate) => candidate.stage === stage && candidate.status === "ok");
       expect(record, `no successful ${stage} run`).toBeTruthy();
       const detail = await getRun(record!.id);
       const names = detail!.steps.map((step) => step.name);
-      for (const round of [1, 2, 3]) {
-        expect(names, `${stage} round ${round} critic`).toContain(`round${round}:critic`);
-        expect(names, `${stage} round ${round} revision`).toContain(`round${round}:proposer-revise`);
-      }
-      // The judge comes last, after the third exchange.
-      expect(names.indexOf("judge")).toBeGreaterThan(names.indexOf("round3:critic"));
       const exchanges = detail!.steps.find((step) => step.name === "exchanges");
-      expect((exchanges?.data as unknown[] | undefined)?.length).toBe(3);
-      expect(detail!.evals.find((score) => score.name === "exchanges")?.value).toBe(3);
-      const first = detail!.steps.find(step => step.name === "round1:critic")?.data as { subject: string }[];
-      const last = detail!.steps.find(step => step.name === "round3:critic")?.data as { subject: string }[];
-      const matched = first.filter(item => first.filter(other => other.subject === item.subject).length === 1
-        && last.filter(other => other.subject === item.subject).length === 1);
-      expect(detail!.evals.some(score => score.name === "critic_score_gain")).toBe(matched.length > 0);
+      const rounds = exchanges?.data as { round: number; to_revise: number; dropped: number }[];
+      expect(rounds.length, `${stage} exchange count`).toBeGreaterThanOrEqual(1);
+      expect(rounds.length, `${stage} exchange count`).toBeLessThanOrEqual(3);
+      expect(rounds.map((round) => round.round)).toEqual(rounds.map((_, index) => index + 1));
+      for (const round of rounds) {
+        expect(names, `${stage} round ${round.round} critic`).toContain(`round${round.round}:critic`);
+        if (round.to_revise + round.dropped > 0) {
+          expect(names, `${stage} round ${round.round} revision`).toContain(`round${round.round}:proposer-revise`);
+        }
+      }
+      const criticIndex = names.findLastIndex((name) => /^round\d+:critic(?:-final)?$/.test(name));
+      const evidenceIndex = names.indexOf("judge:evidence");
+      expect(evidenceIndex).toBeGreaterThan(criticIndex);
+      expect(names.indexOf("judge")).toBeGreaterThan(evidenceIndex);
+      expect(detail!.evals.find((score) => score.name === "exchanges")?.value).toBe(rounds.length);
+      type Revision = { subject: string; revision: string };
+      const evidence = detail!.steps[evidenceIndex].data as { candidates: Revision[]; critiques: Revision[] };
+      const finalProposal = detail!.steps.findLast((step) => /^round\d+:proposer(?:-revise)?$/.test(step.name));
+      const { candidates } = finalProposal!.data as { candidates: unknown[] };
+      expect(evidence.candidates.map((row) => row.revision), `${stage} final candidate revisions`).toEqual(candidates.map(evidenceHash));
+      expect(evidence.critiques, `${stage} judge evidence`).toEqual(expect.arrayContaining(evidence.candidates));
+      expect(evidence.critiques).toHaveLength(evidence.candidates.length);
     }
   }, 60_000);
 
-  it("runs the split proposal through the same three exchanges", async () => {
+  it("runs the split proposal through the same bounded exchanges", async () => {
     const consolidated = await run<ConsolidationOutput>("S7", {});
     const partial = consolidated.output.unresolved_partials[0];
     if (!partial) return;
     const result = await runStage({ stage: "S6", input: { gap_id: partial.gap_id }, ...LEAD });
     const detail = await getRun(result.run_id);
     const names = detail!.steps.map((step) => step.name);
-    expect(names).toContain("round3:critic");
-    expect(names.indexOf("judge")).toBeGreaterThan(names.indexOf("round3:critic"));
+    const exchanges = detail!.steps.find((step) => step.name === "exchanges")?.data as { round: number }[];
+    expect(exchanges.length).toBeGreaterThanOrEqual(1);
+    expect(exchanges.length).toBeLessThanOrEqual(3);
+    const evidenceSteps = detail!.steps.filter((step) => /^round\d+:critic(?:-final)?$/.test(step.name));
+    expect(names.indexOf("judge")).toBeGreaterThan(names.indexOf(evidenceSteps.at(-1)!.name));
     expect((result.output as { proposal: unknown }).proposal).toBeTruthy();
   }, 60_000);
 

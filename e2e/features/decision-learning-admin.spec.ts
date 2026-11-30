@@ -126,7 +126,7 @@ test("supported S8 candidate earns owner approval and rollback restores baseline
     await expect(page.getByRole("button", { name: `Roll back ${revision.id}`, exact: true })).toBeVisible();
 
     // Assert: approval records the authenticated actor and baseline -> candidate;
-    // subsequent ordinary stage calls actually receive the approved instructions.
+    // the live suggester receives the approved instructions and the critic stays independent.
     const approved = await report();
     expect(approved.history).toHaveLength(1);
     expect(approved.history![0]).toMatchObject({ stage: "S8", action: "approve", before_id: null, after_id: revision.id, actor: { name: "Learning Browser Owner", function: "medical_affairs" } });
@@ -135,8 +135,12 @@ test("supported S8 candidate earns owner approval and rollback restores baseline
     expect(approval).toMatchObject({ evaluation_id: evaluation.id, generation: 1 });
     fixture.calls.length = 0;
     const live = await post("/api/modules", { stage: "S8", input: { gap_ids: [ids[0]], dry_run: true } });
-    expect(fixture.calls.length).toBeGreaterThan(0);
-    expect(fixture.calls.every(call => call.system.includes(CANDIDATE_INSTRUCTION))).toBe(true);
+    const suggestions = fixture.calls.filter(call => call.purpose === "priority-suggester");
+    const critiques = fixture.calls.filter(call => call.purpose === "priority-critic");
+    expect(suggestions.length).toBeGreaterThan(0);
+    expect(critiques.length).toBeGreaterThan(0);
+    expect(suggestions.every(call => call.system.includes(CANDIDATE_INSTRUCTION))).toBe(true);
+    expect(critiques.every(call => !call.system.includes(CANDIDATE_INSTRUCTION))).toBe(true);
     const [activeRun] = await db`select steps from ${db(workspace.schema_name)}.module_runs where id=${live.run_id}`;
     expect(activeRun.steps.find((step: { name: string }) => step.name === "prompt:variant").data.version).toBe(revision.id);
     const stale = await owner.request.post(`${url}/api/admin/learning`, { data: { action: "approve", revision_id: revision.id, evaluation_id: evaluation.id, expected_active_id: null } });
