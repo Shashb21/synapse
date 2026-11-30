@@ -157,6 +157,25 @@ describe("KAN-269 document structure extraction", () => {
     expect(document.blocks.map((block) => block.text)).toEqual(["Supported choice"]);
   });
 
+  it("selects one Word body branch around entire paragraphs and tables", async () => {
+    const paragraph = (text: string) => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`;
+    const table = (text: string) => `<w:tbl><w:tr><w:tc>${paragraph(text)}</w:tc></w:tr></w:tbl>`;
+    const choice = `${paragraph("Coverage 34%")}${table("Selected cell")}`;
+    const fallback = `${paragraph("Coverage 34%")}${table("Duplicate fallback")}`;
+    const buffer = await officeZip({
+      "word/document.xml": `<w:document><w:body>${paragraph("Before")}<mc:AlternateContent><mc:Choice Requires="wps">${choice}</mc:Choice><mc:Fallback>${fallback}</mc:Fallback></mc:AlternateContent>${paragraph("After")}</w:body></w:document>`,
+    });
+
+    const document = await parseLocalDocument({ filename: "body-alternatives.docx", buffer });
+
+    expect(document.blocks.map((block) => [block.location.ref, block.text])).toEqual([
+      ["Paragraph 1", "Before"],
+      ["Paragraph 2", "Coverage 34%"],
+      ["Table 1, row 1, column 1", "Selected cell"],
+      ["Paragraph 3", "After"],
+    ]);
+  });
+
   it("uses the fallback when Word compatibility choices are unsupported", async () => {
     const buffer = await officeZip({
       "word/document.xml": '<w:document><w:body><w:p><w:r><w:drawing><mc:AlternateContent><mc:Choice Requires="unsupported"><wps:txbx><w:txbxContent><w:p><w:r><w:t>Unsupported choice</w:t></w:r></w:p></w:txbxContent></wps:txbx></mc:Choice><mc:Fallback><v:shape><w:txbxContent><w:p><w:r><w:t>Fallback text</w:t></w:r></w:p></w:txbxContent></v:shape></mc:Fallback></mc:AlternateContent></w:drawing></w:r></w:p></w:body></w:document>',

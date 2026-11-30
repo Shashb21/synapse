@@ -3,6 +3,7 @@ import JSZip from "jszip";
 import * as XLSX from "xlsx";
 import type { ParsedBlock, ParsedDocument, StakeholderFunction } from "@/lib/schema";
 import { hashId } from "@/lib/text";
+import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
 
 const PPTX =
   "application/vnd.openxmlformats-officedocument.presentationml.presentation";
@@ -76,7 +77,6 @@ function selectWordCompatibilityBranches(xml: string): string {
 
 /** Keep body runs together and report text-box paragraphs separately. */
 function wordParagraph(contents: string): { body: string; textBoxParagraphs: string[] } {
-  contents = selectWordCompatibilityBranches(contents);
   const textBoxParagraphs: string[] = [];
   let cursor = 0;
   let body = "";
@@ -408,7 +408,7 @@ async function parseDocx(buffer: Buffer): Promise<OfficeExtraction> {
   const zip = await JSZip.loadAsync(buffer);
   const file = zip.file("word/document.xml");
   if (!file) throw new Error("The DOCX is missing word/document.xml and cannot be read.");
-  const xml = await file.async("string");
+  const xml = selectWordCompatibilityBranches(await file.async("string"));
   const body = /<w:body\b[^>]*>([\s\S]*?)<\/w:body>/.exec(xml)?.[1] ?? xml;
   const blocks: OfficeExtraction["blocks"] = [];
   const warnings: string[] = [];
@@ -535,8 +535,8 @@ export async function parseLocalDocument(args: {
   }
 
   if (blocks.length === 0 && (lower.endsWith(".pptx") || lower.endsWith(".docx") || mime === PPTX || mime === DOCX)) {
-    throw new Error(
-      `${args.filename} contains no readable text. It may contain only images, charts, or scanned pages; upload a text-readable version.`,
+    throw new TrustedApplicationError(
+      "This document contains no readable text. It may contain only images, charts, or scanned pages. Please upload a text-readable version.",
     );
   }
 
