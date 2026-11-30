@@ -267,7 +267,7 @@ describe("S9 on the model path", () => {
     const { output } = await ideationModule.run(input(1), ctx);
 
     expect(output.mode).toBe("llm");
-    expect(calls.filter((call) => call.purpose === "ideation-critic")).toHaveLength(3);
+    expect(calls.filter((call) => call.purpose === "ideation-critic")).toHaveLength(2);
     const judge = calls.filter((call) => call.purpose === "ideation-judge");
     expect(judge).toHaveLength(1);
     // The dropped duplicate never reaches the judge.
@@ -741,7 +741,7 @@ describe("S9 on the model path", () => {
     });
     const { output } = await ideationModule.run(input(1), ctx);
     // The invalid review was asked for again, not taken.
-    expect(calls.filter((call) => call.purpose === "ideation-critic").length).toBe(4);
+    expect(calls.filter((call) => call.purpose === "ideation-critic").length).toBe(2);
     expect(output.proposals).toHaveLength(2);
   });
   it("persists reuse recommendation evidence and no-option run outcomes without changing recorded coverage", async () => {

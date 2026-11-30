@@ -10,6 +10,7 @@ import { db, ensurePlatformSchema } from "@/modules/kernel/db";
 import { newId, nowIso } from "@/modules/kernel/ids";
 import { registerModule } from "@/modules/kernel/registry";
 import { PROPOSER_CRITIC_EXCHANGES, runAgenticCycle, type Critique } from "@/modules/kernel/agentic";
+import { evidenceHash } from "@/modules/kernel/decision-replay";
 import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
 import { modelRows } from "@/modules/kernel/model-rows";
 import { NoRouteError } from "@/modules/llm/provider";
@@ -847,6 +848,10 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
     const tacticBatch = new Map(orderedTactics.map((tactic, index) => [tactic.id, Math.floor(index / MAX_PAIRS_PER_PROMPT)]));
     const shared: Shared = { ctx, state, input, gapById, tactics: orderedTactics, tacticBatch, fragmentAssessments: new Map(), hints: "", blocked: blockedPairs(state), stale, rejections: new Map() };
     const reviewByGap = new Map<string, Review>();
+    // A gap keeps its identity across revisions, but a critic review applies only
+    // to the exact row shown to that critic. The judge must not carry evidence
+    // forward to a changed replay row when no final critic response exists.
+    const reviewByCandidate = new Map<string, Review>();
 
     const outcome = await runAgenticCycle<Row>(ctx, "S4", {
       subjectOf,
@@ -895,6 +900,7 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
         return rows.map((row) => {
           const review = reviews.get(row.gap_id)!;
           reviewByGap.set(row.gap_id, review);
+          reviewByCandidate.set(evidenceHash(row), review);
           return {
             subject: subjectOf(row),
             verdict: review.verdict,
@@ -916,12 +922,12 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
           score: 50,
           note: "Test stub: no model judge was called.",
         }));
-        // The critic stores structured mapping observations by gap. Attach the
-        // observation made for this final candidate set before serializing the
-        // judge payload, rather than relying on an earlier proposer revision.
+        // Attach only the observation made for the exact final row before
+        // serializing the judge payload. Gap identity alone is insufficient:
+        // a later revision can retain its gap ID while changing its evidence.
         const judgedRows = candidates.map((row) => ({
           ...row,
-          review: reviewByGap.get(row.gap_id) ?? row.review,
+          review: reviewByCandidate.get(evidenceHash(row)) ?? null,
         }));
         const verdicts = await completeReviews(shared, judgedRows, "judge verdict",
           request => llmVerdicts(shared, request),

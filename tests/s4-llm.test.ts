@@ -10,6 +10,7 @@ import { COVERAGE_DIMENSIONS } from "@/lib/iegp/enums";
 import { buildMappingTableView } from "@/lib/iegp/mapping-table";
 import { createGap, loadState, recordMissedTactic, resetDemoSetup } from "@/lib/iegp/store";
 import { kgMappingModule } from "@/modules/stages/s4-kg-mapping/module";
+import { VELMARA_DEMO_FIXTURE } from "@/lib/demo/replay-provider";
 
 /**
  * The model path of S4, with a scripted model in place of a provider: the
@@ -782,6 +783,35 @@ describe("S4 on the model path", () => {
     expect((judged.body.rows as { revised_after_review?: boolean }[])
       .every((row) => row.revised_after_review === undefined)).toBe(true);
     expect(output.rows.find((row) => row.gap_id === b)).toMatchObject({ tactic_ids: [t1], mapping_status: "partially_addressed" });
+  });
+
+  it("omits stale critic evidence when replay's third revision changes a row", async () => {
+    const [a, b] = gapIds as [string, string];
+    const [t1] = tacticIds as [string, string];
+    let criticRounds = 0;
+    let revision = 0;
+    const { ctx, calls } = context((call) => {
+      if (call.purpose === "mapping-table-critic") {
+        criticRounds += 1;
+        return reviewsFor(call, (id) => (id === a ? "revise" : "keep"));
+      }
+      if (call.purpose === "mapping-table-judge") return verdictsFor(call);
+      revision += 1;
+      return {
+        rows: gapIdsOf(call).map((id) => (
+          id === a ? mapped(id, t1, "partial", `revision ${revision}`) : unmapped(id)
+        )),
+      };
+    });
+    ctx.route.demo = { workspace_id: ctx.workspace_id, fixture: VELMARA_DEMO_FIXTURE, mode: "replay" };
+
+    await kgMappingModule.run(input(), ctx);
+
+    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(3);
+    const judged = calls.find((call) => call.purpose === "mapping-table-judge")!;
+    const finalA = (judged.body.rows as { gap: { id: string }; last_review?: unknown }[])
+      .find((row) => row.gap.id === a)!;
+    expect(finalA.last_review).toBeUndefined();
   });
 
   it("shows a gap S4 has not mapped as not mapped yet, with no invented status or confidence", async () => {
