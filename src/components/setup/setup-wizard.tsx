@@ -249,7 +249,7 @@ export function SetupWizard({
         <p className="text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">
           IEGP setup{workspaceName ? ` · ${workspaceName}` : ""}
         </p>
-        <h2 className="text-[15px] font-bold tracking-tight text-foreground">
+        <h2 className="text-headline font-bold tracking-tight text-foreground">
           {form.asset_name ? `${form.asset_name} evidence plan` : "Set up this Integrated Evidence Generation Plan"}
         </h2>
         <p className="max-w-2xl text-callout leading-5 text-muted-foreground">
@@ -301,7 +301,7 @@ export function SetupWizard({
           <div className="flex items-start gap-3">
             <Rocket className="mt-0.5 size-6 shrink-0 text-[var(--chart-1)]" aria-hidden />
             <div className="grid gap-1">
-              <h2 className="text-[15px] font-bold tracking-tight">Welcome to your new workspace</h2>
+              <h2 className="text-headline font-bold tracking-tight">Welcome to your new workspace</h2>
               <p className="max-w-2xl text-body leading-relaxed text-muted-foreground">
                 This workspace holds one Integrated Evidence Generation Plan. The next steps capture its context.
                 Your work is saved to this workspace only; you can return to edit it from Get started. A short walkthrough follows setup.

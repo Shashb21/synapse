@@ -142,14 +142,14 @@ function HarnessCard({
             Customers: AI {entry.customersOn ? "on" : "off"}
           </span>
         ) : (
-          <span className="rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-caption font-semibold text-amber-800 dark:text-amber-300">
+          <span className="rounded-sm bg-unknown/15 px-1.5 py-0.5 text-caption font-semibold text-unknown-foreground">
             No AI module developed yet
           </span>
         )}
       </header>
 
       {!entry.built ? (
-        <p className="rounded-md border border-dashed border-amber-500/40 bg-amber-500/5 px-3 py-2 text-callout text-foreground" role="note">
+        <p className="rounded-md border border-dashed border-unknown/40 bg-unknown/5 px-3 py-2 text-callout text-foreground" role="note">
           There is no AI module for this use case, so there is nothing to run. Today the gap status is computed by rules
           from the mappings (completed, ongoing and planned tactics count; proposed ones do not) and a person confirms it
           on Evidence Inventory.

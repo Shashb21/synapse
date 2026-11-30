@@ -91,7 +91,7 @@ export function DemoResetBar({ workspace }: { workspace: WorkspaceTagModel["curr
     <div
       data-app-chrome
       data-testid="demo-reset-bar"
-      className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-amber-500/30 bg-amber-500/5 px-4 py-1 text-caption text-muted-foreground sm:px-6"
+      className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-unknown/30 bg-unknown/5 px-4 py-1 text-caption text-muted-foreground sm:px-6"
     >
       <DemoBadge testId="demo-bar-badge" />
       <span>

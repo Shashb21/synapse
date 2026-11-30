@@ -56,6 +56,17 @@ describe("KAN-68 QA polish", () => {
     });
   });
 
+  it("uses neutral priority bars in the gaps workbench, never status hues", () => {
+    const workbench = src("src/components/gaps-workbench.tsx");
+    const priorityChip = workbench.slice(
+      workbench.indexOf("function PriorityChip"),
+      workbench.indexOf("\nfunction SortHeader"),
+    );
+    expect(workbench).toContain('import { PriorityBars } from "@/components/matrix/bands";');
+    expect(priorityChip).toContain("<PriorityBars band={priority.band} />");
+    expect(priorityChip).not.toMatch(/(?:rose|amber|blue|stone)-(?:50|100|200|300|500|800)/);
+  });
+
   it("an action dialog remounts a field whose default changed instead of changing it in place", () => {
     // Base UI warns when an uncontrolled FieldControl's defaultValue changes (Type scores, then refresh).
     const dialog = src("src/components/platform/action-dialog.tsx");

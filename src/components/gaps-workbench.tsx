@@ -1,5 +1,6 @@
 "use client";
 
+import { PriorityBars } from "@/components/matrix/bands";
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import styles from "./gaps-workbench.module.css";
@@ -154,21 +155,15 @@ const PRIORITY_LABELS: Record<GapPriority["band"], string> = { high: "High", med
 
 function PriorityChip({ priority }: { priority?: GapPriority }) {
   if (!priority) return <span className="text-caption text-muted-foreground">—</span>;
-  const tone =
-    priority.band === "high"
-      ? "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
-      : priority.band === "medium"
-        ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
-        : priority.band === "low"
-          ? "border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-300"
-          : "border-stone-200 bg-stone-100 text-stone-600 dark:border-stone-500/30 dark:bg-stone-500/10 dark:text-stone-300";
+  // Priority has no hue (KAN-158): bars and a word, so it never reads as a status.
   return (
     <span
-      className={cn("inline-flex items-center rounded border px-1.5 py-0.5 text-[10.5px] font-medium", tone)}
+      className="inline-flex items-center gap-1.5 text-callout font-medium text-foreground"
       title={priority.validated ? "Validated on the Prioritization Matrix" : "Draft — not validated yet"}
     >
+      <PriorityBars band={priority.band} />
       {PRIORITY_LABELS[priority.band]}
-      {priority.validated ? null : <span className="ml-1 font-normal opacity-70">draft</span>}
+      {priority.validated ? null : <span className="font-normal text-muted-foreground">draft</span>}
     </span>
   );
 }
@@ -200,7 +195,7 @@ function SortHeader({
         className="inline-flex items-center gap-1 text-caption uppercase tracking-[0.08em] text-muted-foreground hover:text-foreground"
       >
         {label}
-        <span aria-hidden className={cn("text-[9px]", active ? "text-foreground" : "opacity-40")}>
+        <span aria-hidden className={cn("text-caption", active ? "text-foreground" : "opacity-40")}>
           {active && sort!.dir === "desc" ? "▼" : "▲"}
         </span>
       </button>
@@ -209,7 +204,7 @@ function SortHeader({
 }
 
 const selectClass =
-  "h-8 rounded-md border border-input bg-card px-2 text-[11.5px] text-foreground focus-visible:outline-2 focus-visible:outline-ring";
+  "h-8 rounded-md border border-input bg-card px-2 text-caption text-foreground focus-visible:outline-2 focus-visible:outline-ring";
 
 /**
  * Evidence Inventory (KAN-8, the owner's Figma design): a Jira-style list of every
@@ -357,7 +352,7 @@ export function GapsWorkbench({
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search gaps…"
                 aria-label="Search gaps"
-                className="h-8 w-56 rounded-md border border-input bg-muted/50 px-2.5 text-[11.5px] text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                className="h-8 w-56 rounded-md border border-input bg-muted/50 px-2.5 text-caption text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring"
               />
               <span className="ml-auto text-caption text-muted-foreground" aria-live="polite">
                 Showing {visible.length} of {cards.length} gaps · counts below cover all gaps
@@ -527,7 +522,7 @@ export function GapsWorkbench({
                         </td>
                         <td className="px-3 py-2 align-top text-caption text-muted-foreground">
                           <span className="mb-1 block text-caption text-muted-foreground md:hidden">Tactics</span>{card.tactics.length}
-                          {card.needs_review ? <span className="ml-1 text-amber-700 dark:text-amber-300">· review</span> : null}
+                          {card.needs_review ? <span className="ml-1 text-unknown-foreground">· review</span> : null}
                         </td>
                       </tr>
                       {open && focusTask ? <tr><td colSpan={8} className="bg-muted/30 px-3 py-3">

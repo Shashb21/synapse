@@ -78,7 +78,7 @@ export function AiSwitchPanel({
                 </p>
               </div>
               {!section.built ? (
-                <span className="rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-caption font-semibold text-amber-800 dark:text-amber-300">
+                <span className="rounded-sm bg-unknown/15 px-1.5 py-0.5 text-caption font-semibold text-unknown-foreground">
                   No AI module developed yet
                 </span>
               ) : mayToggle && sections ? (

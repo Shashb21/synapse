@@ -334,7 +334,7 @@ function RoomGapCard({
         <span className="text-body text-muted-foreground">{DOMAIN_LABELS[card.domain]}</span>
       </div>
       <GapStatusDisagreement computedStatus={card.computed_status} override={card.status_override} />
-      <h3 className="mt-2 text-[15px] font-semibold leading-6 text-foreground">
+      <h3 className="mt-2 text-headline font-semibold leading-6 text-foreground">
         <span className="mr-1 font-mono text-caption font-normal text-primary">{card.gap_id}</span>
         {card.gap_name}
       </h3>

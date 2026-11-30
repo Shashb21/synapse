@@ -237,7 +237,7 @@ export function AxisChooser({
   return (
     <section className="grid gap-4 border border-border bg-card/40 p-4" aria-labelledby="axis-chooser">
       <div>
-        <h2 id="axis-chooser" className="text-[15px] font-medium text-foreground">
+        <h2 id="axis-chooser" className="text-headline font-medium text-foreground">
           1. Choose axes for {scopeLabel}
         </h2>
         <p className="mt-1 max-w-2xl text-sm leading-5 text-muted-foreground">
@@ -601,7 +601,7 @@ export function PrioritizeMatrix({
   return (
     <div ref={matrixRef} className="grid gap-4">
       <div>
-        <h2 className="text-[15px] font-medium text-foreground">1. Choose axes</h2>
+        <h2 className="text-headline font-medium text-foreground">1. Choose axes</h2>
         <p className="mt-1 text-callout leading-5 text-muted-foreground">Changing axes changes the plotted view for this setting and saves immediately. Priority applies across all settings.</p>
         <MatrixPlacementHelp />
       </div>
@@ -662,7 +662,7 @@ export function PrioritizeMatrix({
         </div>
       </div>
       <div>
-        <h2 className="text-[15px] font-medium text-foreground">2. Review placement</h2>
+        <h2 className="text-headline font-medium text-foreground">2. Review placement</h2>
         <p className="mt-1 text-callout leading-5 text-muted-foreground">
           Select a gap to review its context and scores.
           {mayPrioritize ? " Save a draft placement, then validate priority with your own reason in the gap details." : null}
@@ -678,7 +678,7 @@ export function PrioritizeMatrix({
               aria-pressed={on}
               onClick={() => setHighlight(on ? null : b)}
               className={cn(
-                "inline-flex items-center gap-2 rounded-lg border bg-card px-3 py-1.5 text-[11.5px] transition-colors",
+                "inline-flex items-center gap-2 rounded-lg border bg-card px-3 py-1.5 text-caption transition-colors",
                 on ? "border-current" : "border-border hover:bg-muted",
               )}
               style={on ? { color: BAND_TOKENS[b] } : undefined}

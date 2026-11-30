@@ -128,7 +128,7 @@ export function GapSuggestions({ suggestions }: { suggestions: GapSuggestionCard
   return (
     <section
       aria-labelledby="gap-suggestions-heading"
-      className="rounded-lg border border-amber-200 bg-amber-50/60 p-4 dark:border-amber-500/30 dark:bg-amber-500/5"
+      className="rounded-lg border border-unknown/30 bg-unknown/5 p-4"
       data-testid="gap-suggestions"
     >
       <details id="source-suggestions">
@@ -158,8 +158,8 @@ export function NewSourceNote({
   newSource: { at: string; statement: string | null; source_title: string | null };
 }) {
   return (
-    <div className="mt-3 rounded-md border border-amber-200 bg-amber-50/70 p-3 text-callout dark:border-amber-500/30 dark:bg-amber-500/5">
-      <p className="font-medium text-amber-800 dark:text-amber-300">
+    <div className="mt-3 rounded-md border border-unknown/30 bg-unknown/10 p-3 text-callout">
+      <p className="font-medium text-unknown-foreground">
         New source added{newSource.source_title ? `: ${newSource.source_title}` : ""}
       </p>
       {newSource.statement ? <p className="mt-1 text-foreground">{newSource.statement}</p> : null}
@@ -182,7 +182,7 @@ export function NewSourceNote({
 /** A small pill for a gap row: a new source joined after it was validated. */
 export function NewSourcePill() {
   return (
-    <span className="ml-1 inline-flex items-center rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300">
+    <span className="ml-1 inline-flex items-center rounded border border-unknown/30 bg-unknown/10 px-1.5 py-0.5 text-caption font-medium text-unknown-foreground">
       New source added
     </span>
   );

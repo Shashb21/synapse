@@ -157,7 +157,7 @@ export async function PrioritizePlace({
                   href={scopeHref(tag)}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] font-medium no-underline",
+                    "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-caption font-medium no-underline",
                     active
                       ? "border-primary bg-primary text-primary-foreground"
                       : "border-border bg-background text-muted-foreground hover:text-foreground",

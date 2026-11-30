@@ -358,9 +358,9 @@ export function TimelineBoard({
       ) : null}
 
       {!viewingVersion && issues.length + gapBlockers.length > 0 ? (
-        <details className="grid gap-1 border border-amber-500/50 bg-amber-50 p-3 rounded-lg dark:bg-amber-950/30" data-testid="final-save-checklist">
+        <details className="grid gap-1 border border-unknown/50 bg-unknown/10 p-3 rounded-lg" data-testid="final-save-checklist">
           <summary className="cursor-pointer text-callout font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-ring">
-            <AlertTriangle className="inline size-4 text-amber-600" aria-hidden /> Before this can be saved as final (
+            <AlertTriangle className="inline size-4 text-unknown-foreground" aria-hidden /> Before this can be saved as final (
             {plural(issues.length + gapBlockers.length, "item")})
             <span className="ml-2 font-normal">A draft can still be saved. Expand to review blockers.</span>
           </summary>
@@ -425,7 +425,7 @@ export function TimelineBoard({
             className={cn(
               "rounded-md border px-2.5 py-1 text-caption font-medium",
               showDependencies
-                ? "border-primary/40 bg-primary/10 text-indigo-800 dark:text-indigo-300"
+                ? "border-primary/40 bg-primary/10 text-primary"
                 : "border-border bg-background text-muted-foreground",
             )}
           >
@@ -562,7 +562,7 @@ export function TimelineBoard({
           {selected ? (
             <>
               <SheetHeader>
-                <SheetTitle className="text-[15px]">{selected.tactic_name}</SheetTitle>
+                <SheetTitle className="text-headline">{selected.tactic_name}</SheetTitle>
                 <SheetDescription className="text-callout">
                   {tacticTypeLabel({ type: selected.tactic_type, custom_type: selected.tactic_custom_type })} ·{" "}
                   {selected.tactic_status.replaceAll("_", " ")}
@@ -595,7 +595,7 @@ export function TimelineBoard({
                     </Badge>
                   ) : null}
                   {datedSelection && estimatedFields(datedSelection.meta.schedule_basis).length > 0 ? (
-                    <Badge variant="outline" className="border-amber-500 text-caption text-amber-700" data-testid="estimate-badge">
+                    <Badge variant="outline" className="border-unknown/50 text-caption text-unknown-foreground" data-testid="estimate-badge">
                       {datedSelection.meta.estimate_stale ? "Estimate — out of date" : "Estimate"}
                     </Badge>
                   ) : null}
@@ -659,7 +659,7 @@ export function TimelineBoard({
                     {datedSelection.meta.manual ? <Row label="Added" value="by hand" /> : null}
                   </dl>
                   {estimatedFields(datedSelection.meta.schedule_basis).length > 0 ? (
-                    <div className="mt-2 grid gap-1 border border-amber-500/50 bg-amber-50 p-2 dark:bg-amber-950/30">
+                    <div className="mt-2 grid gap-1 border border-unknown/50 bg-unknown/10 p-2">
                       <p className="text-caption text-foreground">
                         {datedSelection.meta.estimate_stale
                           ? "These dates were estimated by the model before the tactic or its design changed. Check them."

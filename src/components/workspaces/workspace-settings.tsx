@@ -179,7 +179,7 @@ export function WorkspaceSettings({
       </section>
 
       {notice ? (
-        <p role="status" className="text-callout text-emerald-700 dark:text-emerald-300">
+        <p role="status" className="text-callout text-known-foreground">
           {notice}
         </p>
       ) : null}

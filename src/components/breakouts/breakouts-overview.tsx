@@ -379,7 +379,7 @@ export function BreakoutsOverview({
                     <h2 className="truncate text-body font-semibold text-foreground">{group.name}</h2>
                     {group.note ? <p className="text-caption leading-4 text-muted-foreground">{group.note}</p> : null}
                   </div>
-                  <span className="rounded-full bg-primary/10 px-2 py-px text-caption font-medium text-indigo-800 dark:text-indigo-300">
+                  <span className="rounded-full bg-primary/10 px-2 py-px text-caption font-medium text-primary">
                     {members.length} gap{members.length === 1 ? "" : "s"}
                   </span>
                 </div>
