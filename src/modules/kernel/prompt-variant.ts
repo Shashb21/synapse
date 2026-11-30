@@ -25,7 +25,15 @@ export function withPromptRevision<T>(revision: { id: string | null; instruction
   return revisions.run(revision, fn);
 }
 export function scopedPromptRevision() { return revisions.getStore(); }
-/** Bind once per stage run so every proposer, critic and judge uses the same instruction. */
+/**
+ * Bind once per stage run, but apply approved lessons only to the role that
+ * authors candidates. Critics and judges must remain independent evaluators.
+ */
 export function revisionCompletion(complete: import('./contracts').JsonCompletion, instruction: string): import('./contracts').JsonCompletion {
-  return args => complete({ ...args, system: instruction ? `${args.system}\n\nApproved stage instructions:\n${instruction}` : args.system });
+  return args => complete({
+    ...args,
+    system: instruction && (args.role === "proposer" || args.role === "reviser")
+      ? `${args.system}\n\nApproved stage instructions:\n${instruction}`
+      : args.system,
+  });
 }

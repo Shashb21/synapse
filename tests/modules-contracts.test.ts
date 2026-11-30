@@ -36,6 +36,7 @@ import { DEFAULT_AXES, parseAxesConfig, validateAxes } from "@/modules/stages/s8
 import { addMonths, buildTimeline, monthsBetween, timelineCandidates } from "@/modules/stages/s10-timeline/build";
 import { buildSeed } from "@/lib/iegp/seed";
 import { displayedGapStatus } from "@/lib/iegp/engine";
+import { revisionCompletion } from "@/modules/kernel/prompt-variant";
 
 
 /** Test-only judge for exercising the kernel loop: accepts what the critic kept above a floor. */
@@ -122,10 +123,20 @@ describe("the locked agentic loop", () => {
       complete: async () => {
         throw new Error("test fixture does not prompt");
       },
+      // Evaluation replay keeps this kernel-unit fixture independent of the
+      // workspace database used to look up worked examples.
+      replay: {
+        evaluation: true,
+        input: {},
+        facts: {},
+        module_id: "loop.test",
+        module_version: "1.0.0",
+        prompt_version: "test",
+      },
     };
   }
 
-  it("runs three proposer↔critic exchanges before the judge, and traces every round", async () => {
+  it("stops once a repaired current revision has direct keep evidence", async () => {
     const recorder = new RunRecorder({
       workspace_id: "test",
       stage: "S2",
@@ -186,19 +197,19 @@ describe("the locked agentic loop", () => {
       judge: testJudge<Candidate>((candidate) => candidate.id, 50),
     });
 
-    expect(criticRounds).toEqual([1, 2, 3]);
-    // One initial proposal plus one revision per exchange.
-    expect(proposerCalls).toEqual([1, 2, 3, 4]);
-    expect(outcome.rounds).toHaveLength(PROPOSER_CRITIC_EXCHANGES);
+    expect(criticRounds).toEqual([1, 2]);
+    // Initial proposal plus the one revision that repaired the candidate.
+    expect(proposerCalls).toEqual([1, 2]);
+    expect(outcome.rounds).toHaveLength(2);
     expect(outcome.rounds[0]!.in).toBe(3);
     expect(outcome.rounds[0]!.dropped).toBe(1);
     expect(outcome.rounds[0]!.out).toBe(2);
-    expect(outcome.rounds[2]!.in).toBe(2);
+    expect(outcome.rounds[1]!.in).toBe(2);
 
     // The dialogue repaired "fix me" and withdrew "drop me" before the judge saw anything.
     expect(outcome.judged.map((item) => item.subject).sort()).toEqual(["a", "c"]);
     expect(outcome.accepted.find((candidate) => candidate.id === "c")?.text).toBe("fixed");
-    expect(outcome.rounds[2]!.avg_score).toBeGreaterThan(outcome.rounds[0]!.avg_score);
+    expect(outcome.rounds[1]!.avg_score).toBeGreaterThan(outcome.rounds[0]!.avg_score);
 
     const stepNames = recorder.steps().map((step) => step.name);
     expect(stepNames).toEqual([
@@ -207,9 +218,6 @@ describe("the locked agentic loop", () => {
       "round1:critic",
       "round1:proposer-revise",
       "round2:critic",
-      "round2:proposer-revise",
-      "round3:critic",
-      "round3:proposer-revise",
       "withdrawn-in-dialogue",
       "judge",
       "exchanges",
@@ -224,12 +232,12 @@ describe("the locked agentic loop", () => {
     expect(metricNames).toContain("dialogue_retention");
     expect(metricNames).toContain("critic_score_gain");
     expect(outcome.metrics.find((metric) => metric.name === "exchanges")!.value).toBe(
-      PROPOSER_CRITIC_EXCHANGES,
+      2,
     );
     expect(outcome.metrics.find((metric) => metric.name === "critic_score_gain")!.value).toBeGreaterThan(0);
   });
 
-  it("keeps running the exchanges when the proposer has nothing left to concede", async () => {
+  it("stops after withdrawing every candidate instead of spending empty exchanges", async () => {
     const recorder = new RunRecorder({
       workspace_id: "test",
       stage: "S4",
@@ -250,9 +258,151 @@ describe("the locked agentic loop", () => {
         })),
       judge: testJudge<Candidate>((candidate) => candidate.id),
     });
-    expect(outcome.rounds).toHaveLength(PROPOSER_CRITIC_EXCHANGES);
+    expect(outcome.rounds).toHaveLength(1);
     expect(outcome.judged).toHaveLength(0);
     expect(outcome.metrics.find((metric) => metric.name === "dialogue_retention")!.value).toBe(0);
+  });
+
+  it("judges a revised candidate only with critique evidence for that exact revision", async () => {
+    const recorder = new RunRecorder({
+      workspace_id: "test",
+      stage: "S2",
+      module_id: "loop.test",
+      module_version: "1.0.0",
+      actor: { name: "Loop Test", function: "medical_affairs" },
+      input: {},
+    });
+    const reviewed: string[] = [];
+    const outcome = await runAgenticCycle<Candidate>(fakeContext(recorder), "S2", {
+      subjectOf: (candidate) => candidate.id,
+      proposer: {
+        local: ({ round }) => [{ id: "candidate", text: round === 1 ? "draft" : "revised" }],
+      },
+      critic: (candidates) => {
+        reviewed.push(candidates[0]!.text);
+        return [{
+          subject: "candidate",
+          verdict: candidates[0]!.text === "draft" ? "revise" : "keep",
+          note: candidates[0]!.text,
+          score: candidates[0]!.text === "draft" ? 20 : 90,
+        }];
+      },
+      judge: testJudge<Candidate>((candidate) => candidate.id),
+    });
+
+    expect(reviewed).toEqual(["draft", "revised"]);
+    expect(outcome.critiques).toMatchObject([{ subject: "candidate", note: "revised", score: 90 }]);
+    expect(outcome.judged[0]!.note).toBe("revised");
+  });
+
+  it("collects final critique evidence after the last permitted revision", async () => {
+    const recorder = new RunRecorder({
+      workspace_id: "test",
+      stage: "S2",
+      module_id: "loop.test",
+      module_version: "1.0.0",
+      actor: { name: "Loop Test", function: "medical_affairs" },
+      input: {},
+    });
+    const reviewed: string[] = [];
+    const outcome = await runAgenticCycle<Candidate>(fakeContext(recorder), "S2", {
+      subjectOf: (candidate) => candidate.id,
+      proposer: { local: ({ round }) => [{ id: "candidate", text: `revision-${round}` }] },
+      critic: (candidates) => {
+        const text = candidates[0]!.text;
+        reviewed.push(text);
+        return [{
+          subject: "candidate",
+          verdict: text === "revision-4" ? "keep" as const : "revise" as const,
+          note: text,
+          score: text === "revision-4" ? 95 : 20,
+        }];
+      },
+      judge: testJudge<Candidate>((candidate) => candidate.id),
+    });
+
+    expect(reviewed).toEqual(["revision-1", "revision-2", "revision-3", "revision-4"]);
+    expect(outcome.rounds).toHaveLength(PROPOSER_CRITIC_EXCHANGES);
+    expect(outcome.critiques).toMatchObject([{ note: "revision-4", score: 95 }]);
+    expect(outcome.judged[0]!.note).toBe("revision-4");
+  });
+
+  it("stops before another revision cycle when current candidates already have usable evidence", async () => {
+    const recorder = new RunRecorder({
+      workspace_id: "test",
+      stage: "S2",
+      module_id: "loop.test",
+      module_version: "1.0.0",
+      actor: { name: "Loop Test", function: "medical_affairs" },
+      input: {},
+    });
+    const proposerRounds: number[] = [];
+    const criticRounds: number[] = [];
+    const outcome = await runAgenticCycle<Candidate>(fakeContext(recorder), "S2", {
+      subjectOf: (candidate) => candidate.id,
+      proposer: { local: ({ round }) => { proposerRounds.push(round); return [{ id: "candidate", text: "unchanged" }]; } },
+      critic: (candidates, round) => {
+        criticRounds.push(round);
+        return candidates.map(candidate => ({ subject: candidate.id, verdict: "keep" as const, note: "sufficient", score: 85 }));
+      },
+      judge: testJudge<Candidate>((candidate) => candidate.id),
+    });
+
+    expect(proposerRounds).toEqual([1]);
+    expect(criticRounds).toEqual([1]);
+    expect(outcome.rounds).toHaveLength(1);
+    expect(outcome.metrics.find(metric => metric.name === "exchanges")!.value).toBe(1);
+  });
+
+  it("marks missing or ambiguous critic rows as incomplete current evidence instead of reusing another row", async () => {
+    const recorder = new RunRecorder({
+      workspace_id: "test",
+      stage: "S2",
+      module_id: "loop.test",
+      module_version: "1.0.0",
+      actor: { name: "Loop Test", function: "medical_affairs" },
+      input: {},
+    });
+    let judgeCritiques: Critique[] = [];
+    await runAgenticCycle<Candidate>(fakeContext(recorder), "S2", {
+      subjectOf: (candidate) => candidate.id,
+      proposer: { local: () => [{ id: "first", text: "one" }, { id: "second", text: "two" }] },
+      critic: () => [
+        { subject: "first", verdict: "keep", note: "first copy", score: 90 },
+        { subject: "first", verdict: "keep", note: "duplicate copy", score: 90 },
+      ],
+      judge: ({ candidates, critiques }) => {
+        judgeCritiques = critiques;
+        return candidates.map(candidate => ({ candidate, subject: candidate.id, verdict: "reject" as const, score: 0, note: "fixture" }));
+      },
+    });
+
+    expect(judgeCritiques).toHaveLength(2);
+    expect(judgeCritiques.map(critique => critique.subject).sort()).toEqual(["first", "second"]);
+    expect(judgeCritiques).toEqual(expect.arrayContaining([
+      expect.objectContaining({ subject: "first", verdict: "revise", issues: ["critic_evidence_incomplete"] }),
+      expect.objectContaining({ subject: "second", verdict: "revise", issues: ["critic_evidence_incomplete"] }),
+    ]));
+  });
+});
+
+describe("approved prompt revision scope", () => {
+  it("applies candidate-authoring lessons only to proposer and reviser calls", async () => {
+    const calls: { role?: string; system: string }[] = [];
+    const complete = revisionCompletion(async (args) => {
+      calls.push({ role: args.role, system: args.system });
+      return {};
+    }, "Use explicit evidence links.");
+
+    for (const role of ["proposer", "reviser", "critic", "internal_judge"] as const) {
+      await complete({ role, system: "Base instructions", user: "fixture", purpose: "fixture" });
+    }
+
+    expect(calls.slice(0, 2).map((call) => call.system)).toEqual([
+      "Base instructions\n\nApproved stage instructions:\nUse explicit evidence links.",
+      "Base instructions\n\nApproved stage instructions:\nUse explicit evidence links.",
+    ]);
+    expect(calls.slice(2).map((call) => call.system)).toEqual(["Base instructions", "Base instructions"]);
   });
 });
 
