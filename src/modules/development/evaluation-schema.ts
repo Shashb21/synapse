@@ -24,3 +24,10 @@ export const evaluatorReplySchema = z.object({
   unmatched_output_ids: z.array(z.string().min(1).max(200)).max(MAX_EVALUATION_SEMANTIC_ITEMS), unmatched_reference_ids: z.array(z.string().min(1).max(400)).max(MAX_EVALUATION_SEMANTIC_ITEMS),
 }).strict();
 export type EvaluatorReply = z.infer<typeof evaluatorReplySchema>;
+
+/** New blind graders return one-to-one positive matches; version 1 keeps its original reply contract. */
+export const blindEvaluatorReplySchema = evaluatorReplySchema.extend({
+  // Historical adapters may still send these fields. Version 2 owns both complements.
+  unmatched_output_ids: z.unknown().optional().transform(() => undefined),
+  unmatched_reference_ids: z.unknown().optional().transform(() => undefined),
+});

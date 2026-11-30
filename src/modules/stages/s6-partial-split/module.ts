@@ -14,6 +14,7 @@ import { NoRouteError } from "@/modules/llm/provider";
 import type { ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
 import { loadState, splitPartialGap } from "@/lib/iegp/store";
 import { displayedGapStatus, countingCoverages } from "@/lib/iegp/engine";
+import type { IegpState } from "@/lib/iegp/types";
 import { COVERAGE_DIMENSIONS } from "@/lib/iegp/enums";
 
 const inputSchema = z.object({
@@ -171,6 +172,72 @@ function promptProposal(proposal: Proposal) {
   };
 }
 
+/** Select the parent gap, linked evidence needs and every mapped scope from its frozen state. */
+export function partialSplitEvidence(state: IegpState, gap: IegpState["gaps"][number]) {
+  const coverages = state.coverages.filter((row) => row.gap_id === gap.id);
+  const tacticById = new Map(state.tactics.map((tactic) => [tactic.id, tactic]));
+  const expansions = state.expansions ?? [];
+  const countingIds = new Set(countingCoverages(coverages, state.tactics, expansions)
+    .map(coverage => coverage.expansion_id ?? coverage.tactic_id));
+  const needIds = new Set(
+    state.need_gap_links.filter((link) => link.gap_id === gap.id).map((link) => link.need_id),
+  );
+  // What every model call sees: the facts of the gap, never a pre-drafted split.
+  return {
+    gap: { id: gap.id, name: gap.name, statement: gap.statement, domain: gap.domain },
+    evidence_needs: state.needs
+      .filter((need) => needIds.has(need.id))
+      .map((need) => ({
+        id: need.id,
+        statement: need.statement,
+        stakeholder: need.stakeholder,
+        decision_supported: need.decision_supported,
+        population: need.population,
+        intervention: need.intervention,
+        comparator: need.comparator,
+        outcome: need.outcome,
+        geography: need.geography,
+        timing: need.timing,
+      })),
+    mapped_tactics: coverages.flatMap((coverage) => {
+      const tactic = tacticById.get(coverage.tactic_id);
+      const child = coverage.expansion_id ? expansions.find(e => e.id === coverage.expansion_id && e.tactic_id === tactic?.id && e.gap_ids.includes(gap.id)) : null;
+      if (!tactic || (coverage.expansion_id && !child)) return [];
+      const scopeId = child?.id ?? tactic.id;
+      return [
+        {
+          id: scopeId,
+          parent_tactic_id: tactic.id,
+          expansion_id: child?.id ?? null,
+          name: child?.scope.name ?? tactic.name,
+          type: tactic.type,
+          status: child?.status ?? tactic.status,
+          counts_toward_addressing: countingIds.has(scopeId),
+          evidence_question: child?.scope.evidence_question ?? tactic.evidence_question,
+          population: child?.scope.population ?? tactic.population,
+          intervention: child ? "" : tactic.intervention,
+          comparator: child ? "" : tactic.comparator,
+          outcomes: child?.scope.outcomes ?? tactic.outcomes,
+          geography: child?.scope.geography ?? tactic.geography,
+          expansion_scope: child?.scope ?? null,
+          coverage: {
+            overall: coverage.overall,
+            rationale: coverage.overall_rationale,
+            human_locked: coverage.overall_lock.locked,
+            dimensions: Object.fromEntries(
+              Object.entries(coverage.dimensions).map(([dimension, assessment]) => [
+                dimension,
+                { value: assessment.value, rationale: assessment.rationale },
+              ]),
+            ),
+          },
+        },
+      ];
+    }),
+    coverage_dimensions: COVERAGE_DIMENSIONS,
+  };
+}
+
 export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
   manifest: {
     id: "s6-partial-split.pcj",
@@ -194,73 +261,13 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
     const { state } = (ctx.replay?.facts as Awaited<ReturnType<typeof freezeFacts>> | undefined) ?? await freezeFacts(input);
     const gap = state.gaps.find((row) => row.id === input.gap_id);
     if (!gap) throw new Error(`Unknown gap ${input.gap_id}`);
-    const coverages = state.coverages.filter((row) => row.gap_id === gap.id);
-    const tacticById = new Map(state.tactics.map((tactic) => [tactic.id, tactic]));
-    const expansions = state.expansions ?? [];
-    const countingIds = new Set(countingCoverages(coverages, state.tactics, expansions)
-      .map(coverage => coverage.expansion_id ?? coverage.tactic_id));
+    const facts = partialSplitEvidence(state, gap);
+    const countingIds = new Set(facts.mapped_tactics.filter(tactic => tactic.counts_toward_addressing).map(tactic => tactic.id));
     if (countingIds.size === 0) {
       throw new Error(
         `${gap.id} has no completed, ongoing or planned tactic mapped, so no tactic can close an addressed slice. Map the tactic that closes part of it, or rewrite the gap instead of splitting it.`,
       );
     }
-    const needIds = new Set(
-      state.need_gap_links.filter((link) => link.gap_id === gap.id).map((link) => link.need_id),
-    );
-    // What every model call sees: the facts of the gap, never a pre-drafted split.
-    const facts = {
-      gap: { id: gap.id, name: gap.name, statement: gap.statement, domain: gap.domain },
-      evidence_needs: state.needs
-        .filter((need) => needIds.has(need.id))
-        .map((need) => ({
-          id: need.id,
-          statement: need.statement,
-          stakeholder: need.stakeholder,
-          decision_supported: need.decision_supported,
-          population: need.population,
-          intervention: need.intervention,
-          comparator: need.comparator,
-          outcome: need.outcome,
-          geography: need.geography,
-          timing: need.timing,
-        })),
-      mapped_tactics: coverages.flatMap((coverage) => {
-        const tactic = tacticById.get(coverage.tactic_id);
-        const child = coverage.expansion_id ? expansions.find(e => e.id === coverage.expansion_id && e.tactic_id === tactic?.id && e.gap_ids.includes(gap.id)) : null;
-        if (!tactic || (coverage.expansion_id && !child)) return [];
-        const scopeId = child?.id ?? tactic.id;
-        return [
-          {
-            id: scopeId,
-            parent_tactic_id: tactic.id,
-            expansion_id: child?.id ?? null,
-            name: child?.scope.name ?? tactic.name,
-            type: tactic.type,
-            status: child?.status ?? tactic.status,
-            counts_toward_addressing: countingIds.has(scopeId),
-            evidence_question: child?.scope.evidence_question ?? tactic.evidence_question,
-            population: child?.scope.population ?? tactic.population,
-            intervention: child ? "" : tactic.intervention,
-            comparator: child ? "" : tactic.comparator,
-            outcomes: child?.scope.outcomes ?? tactic.outcomes,
-            geography: child?.scope.geography ?? tactic.geography,
-            expansion_scope: child?.scope ?? null,
-            coverage: {
-              overall: coverage.overall,
-              rationale: coverage.overall_rationale,
-              human_locked: coverage.overall_lock.locked,
-              dimensions: Object.fromEntries(
-                Object.entries(coverage.dimensions).map(([dimension, assessment]) => [
-                  dimension,
-                  { value: assessment.value, rationale: assessment.rationale },
-                ]),
-              ),
-            },
-          },
-        ];
-      }),
-      coverage_dimensions: COVERAGE_DIMENSIONS,
-    };
 
     // The kernel hands similar past reviewer decisions (worked examples, KAN-79) to the proposer; the critic and judge see them too.
     let reviewerHints = "";

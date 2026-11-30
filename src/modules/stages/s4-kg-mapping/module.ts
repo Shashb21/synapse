@@ -11,6 +11,7 @@ import { newId, nowIso } from "@/modules/kernel/ids";
 import { registerModule } from "@/modules/kernel/registry";
 import { PROPOSER_CRITIC_EXCHANGES, runAgenticCycle, type Critique } from "@/modules/kernel/agentic";
 import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
+import { IncompleteAnswerError } from "@/modules/kernel/stage-errors";
 import { modelRows } from "@/modules/kernel/model-rows";
 import { NoRouteError } from "@/modules/llm/provider";
 import type { ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
@@ -177,7 +178,8 @@ function subjectOf(row: Row): string {
   return row.gap_id;
 }
 
-function candidateSets(state: IegpState, input: MappingInput, development = false) {
+/** Select the exact gap and tactic scopes used for a mapping request. */
+export function mappingCandidateSets(state: IegpState, input: MappingInput, development = false) {
   const gaps = state.gaps.filter(
     (gap) =>
       (gapEligibleForMapping(gap.status) || (development && gap.status === "candidate")) &&
@@ -202,8 +204,8 @@ function candidateSets(state: IegpState, input: MappingInput, development = fals
   return { gaps, tactics };
 }
 
-type Gap = ReturnType<typeof candidateSets>["gaps"][number];
-type TacticRow = ReturnType<typeof candidateSets>["tactics"][number];
+type Gap = ReturnType<typeof mappingCandidateSets>["gaps"][number];
+type TacticRow = ReturnType<typeof mappingCandidateSets>["tactics"][number];
 
 const bearsOnGap = (mapping: TacticMapping) => mapping.coverage !== "not_relevant";
 const newAssignment = (mapping: TacticMapping) => bearsOnGap(mapping) && !mapping.review_only;
@@ -242,7 +244,7 @@ const pairKey = (gap_id: string, tactic_id: string) => `${gap_id}::${tactic_id}`
  */
 function localTableRows(state: IegpState, input: MappingInput): Row[] {
   if (!isTestStub()) throw new NoRouteError("Mapping has no rule-based fallback.");
-  const { gaps, tactics } = candidateSets(state, input);
+  const { gaps, tactics } = mappingCandidateSets(state, input);
   const covered = new Set(state.coverages.filter((c) => !c.expansion_id || c.overall !== "unassessed").map((c) => pairKey(c.gap_id, c.expansion_id ?? c.tactic_id)));
   const blocked = blockedPairs(state);
   return gaps.map((gap) => {
@@ -307,10 +309,10 @@ function parseProposedRow(
   staleTactics: string[],
   supplied: ReturnType<typeof suppliedJudgementRecords>,
   /** Told why a row is rejected, so the next attempt can say so (KAN-66). */
-  onReject: (reason: string) => void = () => {},
+  onReject: (reason: string, invalidCitation?: boolean) => void = () => {},
 ): Row | null {
-  const reject = (reason: string): null => {
-    onReject(reason);
+  const reject = (reason: string, invalidCitation = false): null => {
+    onReject(reason, invalidCitation);
     return null;
   };
   const status = mappingStatusSchema.safeParse(raw.mapping_status);
@@ -340,7 +342,7 @@ function parseProposedRow(
     }
     const references = inspectSuppliedJudgementReferences(supplied, item.references);
     if (!references.length && (coverage.data !== "not_relevant" || (item.references !== undefined && (!Array.isArray(item.references) || item.references.length > 0)))) {
-      return reject(`supporting references for ${tactic.id} must cite only supplied records for this gap.`);
+      return reject(`supporting references for ${tactic.id} must cite only supplied records for this gap.`, true);
     }
     mappings.push({
       tactic_id: tactic.id,
@@ -480,6 +482,7 @@ function promptGap(shared: Shared, gapId: string, targets: TacticRow[]) {
 async function llmProposals(
   shared: Shared,
   args: { gapIds: string[]; tactics: TacticRow[]; previous: Map<string, Row>; objections: Map<string, string>; retry: boolean },
+  citationErrors: Map<string, string>,
 ): Promise<Map<string, Row>> {
   const payload = await shared.ctx.complete({
     role: args.previous.size ? "reviser" : "proposer",
@@ -511,8 +514,14 @@ async function llmProposals(
     problems: shared.rejections, report: details => shared.ctx.run.note("answer:invalid", details),
   })) {
     const row = parseProposedRow(raw, shared.gapById.get(id)!, args.tactics, shared.input.max_per_gap, shared.blocked, staleFor(shared, id, args.tactics),
-      suppliedJudgementRecords(shared.state, [id]), reason => shared.rejections.set(id, reason));
-    if (row) map.set(id, row);
+      suppliedJudgementRecords(shared.state, [id]), (reason, invalidCitation) => {
+        shared.rejections.set(id, reason);
+        if (invalidCitation) citationErrors.set(id, reason);
+      });
+    if (row) {
+      citationErrors.delete(id);
+      map.set(id, row);
+    }
   }
   return map;
 }
@@ -544,13 +553,19 @@ async function completeProposals(
       if (!row) return [];
       return [[id, { ...row, mappings: row.mappings.filter(mapping => tacticIds.has(mapping.tactic_id)) }] as const];
     }));
+    const citationErrors = new Map<string, string>();
     const rows = await completeAll({
       ids: slice.ids,
       what: "mapping row",
       describe: id => shared.gapById.get(id)?.name ?? id,
       problems: shared.rejections,
       remedy: REMEDY,
-      ask: (missing, attempt) => llmProposals(shared, { gapIds: missing, tactics: slice.tactics, previous: previousBatch, objections, retry: attempt > 1 }),
+      ask: (missing, attempt) => llmProposals(shared, { gapIds: missing, tactics: slice.tactics, previous: previousBatch, objections, retry: attempt > 1 }, citationErrors),
+    }).catch((error: unknown) => {
+      if (error instanceof IncompleteAnswerError && citationErrors.size) {
+        throw new IncompleteMappingCitation(`${error.message} Unresolved citations: ${[...citationErrors.values()].join(" ")}`, error.what);
+      }
+      throw error;
     });
     for (const [id, row] of rows) rowsByGap.get(id)!.push(row);
   }
@@ -833,7 +848,7 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
   async run(input, ctx) {
     requireLlm(ctx, "Mapping");
     const { state } = (ctx.replay?.facts as Awaited<ReturnType<typeof freezeFacts>> | undefined) ?? await freezeFacts(input);
-    const { gaps, tactics } = candidateSets(state, input, ctx.execution_scope === "development" && ctx.replay?.evaluation === true);
+    const { gaps, tactics } = mappingCandidateSets(state, input, ctx.execution_scope === "development" && ctx.replay?.evaluation === true);
     const gapById = new Map(gaps.map((gap) => [gap.id, gap]));
     const describeGap = (id: string) => gapById.get(id)?.name ?? id;
     // The kernel hands similar past reviewer decisions (worked examples, KAN-79) to the proposer; the critic and judge see them too.
@@ -1128,7 +1143,7 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
   evals: {
     async reserveGold(facts, subject_ids) {
       const source = facts as Awaited<ReturnType<typeof freezeFacts>>;
-      const { gaps } = candidateSets(source.state, inputSchema.parse({ gap_ids: subject_ids }));
+      const { gaps } = mappingCandidateSets(source.state, inputSchema.parse({ gap_ids: subject_ids }));
       const ids = gaps.filter(gap => subject_ids.includes(gap.id)).map(gap => gap.id);
       const state = Object.fromEntries(Object.entries(source.state).map(([key, value]) =>
         [key, key === "gaps" ? gaps.filter(gap => ids.includes(gap.id))
@@ -1190,6 +1205,11 @@ async function freezeFacts(input: z.infer<typeof inputSchema>) {
   return { state: await readStageState() };
 }
 
+/** An experiment may retain an invalid reference for scoring without adopting its coverage. */
+export class InvalidMappingCitation extends Error {}
+/** A mapping row with rejected citations was never repaired before retries ran out. */
+export class IncompleteMappingCitation extends IncompleteAnswerError {}
+
 /** Build isolated coverage using the real dimension and citation contracts, without human adoption. */
 export function developmentMappingCoverages(state: IegpState, rows: MappingTableRow[], runId: string): IegpState["coverages"] {
   return rows.flatMap(row => {
@@ -1197,7 +1217,7 @@ export function developmentMappingCoverages(state: IegpState, rows: MappingTable
     return row.mappings.filter(mapping => !mapping.review_only).map(mapping => {
       if (!state.tactics.some(tactic => tactic.id === (mapping.parent_tactic_id ?? mapping.tactic_id))) throw new Error("Mapping names an unknown tactic.");
       const referencesRequired = mapping.coverage !== "not_relevant" || Boolean(mapping.references?.length);
-      if (referencesRequired && !inspectSuppliedJudgementReferences(suppliedJudgementRecords(state, [row.gap_id]), mapping.references).length) throw new Error("Mappings require valid supplied-record references; relevant mappings require at least one.");
+      if (referencesRequired && !inspectSuppliedJudgementReferences(suppliedJudgementRecords(state, [row.gap_id]), mapping.references).length) throw new InvalidMappingCitation("Mappings require valid supplied-record references; relevant mappings require at least one.");
       const dimensions = emptyDimensions();
       if (mapping.dimensions) for (const dimension of COVERAGE_DIMENSIONS) dimensions[dimension] = { value: mapping.dimensions[dimension], rationale: mapping.rationale, lock: unlocked() };
       return { id: `${runId}:${row.gap_id}:${mapping.tactic_id}`, creation_run_id: runId, human_adopted: false, assessment_origin: "ai" as const, gap_id: row.gap_id, tactic_id: mapping.parent_tactic_id ?? mapping.tactic_id, expansion_id: mapping.expansion_id ?? null, dimensions, overall: mapping.coverage, overall_rationale: mapping.rationale, overall_lock: unlocked(), stale: false, needs_review: false };

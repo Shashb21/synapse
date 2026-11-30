@@ -50,6 +50,7 @@ function savedRoute(temperature = 0.2): FrozenRoute {
 }
 
 type SideOptions = {
+  settingsSource?: ExecutionManifest['settings_source'];
   finishedAt?: string;
   costs?: (number | null)[];
   sourceText?: string;
@@ -71,6 +72,7 @@ function savedSide(id: string, mode: ExecutionMode, options: SideOptions = {}): 
   const prompts = Object.fromEntries(sectionSchema.options.map(name => [name, prompt])) as ExecutionManifest['prompts'];
   const manifest: ExecutionManifest = {
     revision: 1, target: section, sources, config: executionConfigSchema.parse({ mode }),
+    settings_source: options.settingsSource,
     routes: { [section]: roleRoutes } as ExecutionManifest['routes'], modules, prompts,
     prerequisites: {}, code_identity: 'fixture-generation-v1',
     retry_policy: { http_max_attempts: 1, uncertain_resend: false, user_rerun: 'fresh_attempt_may_charge' },
@@ -176,6 +178,41 @@ it('reports provisional per-repeat variation, known zero and unknown costs, miss
     expect.objectContaining({ trial_id: 'repeat-1', latency_ms: 5000, generation_cost_usd: expect.objectContaining({ known_total: null, missing_call_history: false }) }),
     expect.objectContaining({ trial_id: 'repeat-2', latency_ms: 7000, generation_cost_usd: expect.objectContaining({ known_total: null, missing_call_history: false }) }),
   ]);
+});
+
+it('reports repeated production trials using 128000 output tokens while retaining the experimental limit', () => {
+  const options: SideOptions = {
+    settingsSource: 'production',
+    adjustRoutes: routes => {
+      for (const route of Object.values(routes)) {
+        route.requested.max_tokens = 128000;
+        route.actual.params.max_tokens = 128000;
+      }
+    },
+  };
+  const trials = [pair('repeat-1', options, options), pair('repeat-2', options, { ...options, finishedAt: '2026-01-01T00:00:07Z' })];
+  expect(summarizePairedReleaseEvidence(trials)).toMatchObject({
+    controlled: true, refusal_reasons: [],
+    modes: { standard: { gap_extraction: { latency_ms: { min: 5000, max: 7000, range: 2000, observed_trial_count: 2 } } } },
+  });
+  expect(executionRouteSchema.safeParse({ max_tokens: 128000 }).success).toBe(false);
+});
+
+it('refuses saved experimental trials when the actual token budget differs from the frozen request', () => {
+  const options: SideOptions = { settingsSource: 'experimental' };
+  const trials = [pair('repeat-1', options, options), pair('repeat-2', options, options)];
+  for (const { comparison } of trials) {
+    for (const side of [comparison.left, comparison.right]) {
+      side.execution.manifest.routes.gap_extraction.proposer!.actual.params.max_tokens = 128000;
+    }
+  }
+  expect(summarizePairedReleaseEvidence(trials)).toMatchObject({
+    controlled: false,
+    refusal_reasons: expect.arrayContaining([
+      'repeat-1: gap_extraction: missing or incomplete proposer route snapshot',
+      'repeat-2: gap_extraction: missing or incomplete proposer route snapshot',
+    ]),
+  });
 });
 
 it('refuses incomplete or incomparable saved pairs rather than averaging them', () => {
@@ -289,4 +326,15 @@ it.each([
   expect(summary.modes.standard?.gap_extraction?.observations.map(
     observation => observation.generation_cost_usd.zero_cost_call_count,
   )).toEqual([zeros, 0]);
+});
+
+it('reports per-trial observed provider routes, missing call history and repeated quality spread', () => {
+  const summary = summarizePairedReleaseEvidence([pair('repeat-1'), pair('repeat-2', { costs: [] })]);
+  expect(summary.modes.single_pass?.gap_extraction).toMatchObject({
+    precision: { min: 0.5, max: 0.5, range: 0, observed_trial_count: 2 },
+    observations: [
+      { observed_routes: [{ role: 'proposer', provider_id: savedRoute().actual.provider_id, model: savedRoute().actual.model }] },
+      { observed_routes: null },
+    ],
+  });
 });

@@ -22,6 +22,10 @@ export type Prerequisite = { attempt_id: string; output_id: string; result: Deve
 export type ReferenceIdentity = Pick<DevelopmentDocument, 'id' | 'section' | 'sha256' | 'parsed_sha256' | 'source_document_ids'>;
 export type ExecutionManifest = {
   revision: number; target: 'all' | DevelopmentSection; config: ExecutionConfig;
+  settings_source?: import('./production-settings').SettingsSource;
+  production_stages?: ExecutionConfig['stages'];
+  reviewed_inputs?: Partial<Record<import('./reviewed-replay').ReviewedSection, import('./reviewed-replay').ReviewedReplay>>;
+  source_workspace_id?: string | null;
   references?: ReferenceIdentity[];
   sources: DevelopmentDocument[]; routes: FrozenRoutes; code_identity: string;
   modules: Record<DevelopmentSection, SectionModuleIdentity>;

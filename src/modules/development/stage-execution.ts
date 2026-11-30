@@ -1,16 +1,19 @@
 /** Repeatable source-only adapters around the four real customer stage computations. */
 import { z } from 'zod';
+import { hasExtractionCitation } from './citations';
 import { buildBlankWorkspace } from '@/lib/iegp/blank';
-import { countingCoverages, unlocked } from '@/lib/iegp/engine';
+import { canAssessExpansionPlaceholder, countingCoverages, unlocked } from '@/lib/iegp/engine';
+import { assessmentBasis } from '@/lib/iegp/requirement-basis';
 import { EVIDENCE_DOMAINS, TACTIC_STATUSES, TACTIC_TYPES } from '@/lib/iegp/enums';
 import { judgementReferenceSchema } from '@/lib/iegp/judgement-references';
 import type { IegpState } from '@/lib/iegp/types';
 import type { JsonCompletion, ModuleContext, ModuleResult, RunHandle, ResolvedRoute } from '@/modules/kernel/contracts';
-import { withPromptVariant } from '@/modules/kernel/prompt-variant';
+import type { ReviewedReplay } from './reviewed-replay';
+import { revisionCompletion, withPromptVariant } from '@/modules/kernel/prompt-variant';
 import type { ParsedDocumentRecord } from '@/modules/stages/s1-parse/module';
 import { gapExtractModule } from '@/modules/stages/s2-gap-extract/module';
 import { tacticExtractModule } from '@/modules/stages/s3-tactic-extract/module';
-import { kgMappingModule, developmentMappingCoverages, mappingTableRowSchema, type MappingTableRow } from '@/modules/stages/s4-kg-mapping/module';
+import { kgMappingModule, IncompleteMappingCitation, InvalidMappingCitation, developmentMappingCoverages, mappingTableRowSchema, type MappingTableRow } from '@/modules/stages/s4-kg-mapping/module';
 import { partialSplitModule } from '@/modules/stages/s6-partial-split/module';
 import { canonicalParsedJson, sha256 } from './documents';
 import { DevelopmentError, type DevelopmentDocument, type DevelopmentSection } from './schema';
@@ -42,6 +45,7 @@ export type ExecuteDevelopmentSectionInput = {
   sources: readonly DevelopmentDocument[];
   prerequisites: Partial<Record<DevelopmentSection, DevelopmentSectionResult>>;
   mode?: ExecutionMode;
+  reviewed?: ReviewedReplay;
   recorder: RunHandle;
   complete: JsonCompletion;
   route?: ResolvedRoute;
@@ -100,14 +104,14 @@ function sourceState(sources: readonly DevelopmentDocument[], documents: ParsedD
   return state;
 }
 
-const normalizeQuote = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
+
 
 /** Verify real extraction fields and verbatim source citations before they become dependencies. */
 function extractionCandidates(section: DevelopmentSection, rows: unknown[], documents: ParsedDocumentRecord[]): Record<string, unknown>[] {
   return rows.map(raw => {
     const candidate = (section === 'gap_extraction' ? gapCandidate : tacticCandidate).parse(raw);
     const document = documents.find(document => document.id === candidate.document_id && document.source_id === candidate.source_id);
-    if (!document || !normalizeQuote(document.blocks.map(block => block.text).join(' ')).includes(normalizeQuote(candidate.source_quote))) throw new DevelopmentError(422, 'invalid_citation', 'Every extraction must quote its supplied source document.');
+    if (!document || !hasExtractionCitation(document.blocks, candidate.source_quote, candidate.block_id)) throw new DevelopmentError(422, 'invalid_citation', 'Every extraction must quote its supplied source document.');
     return candidate;
   });
 }
@@ -116,9 +120,8 @@ function extractionCandidates(section: DevelopmentSection, rows: unknown[], docu
 function localBlockId(state: IegpState, row: { source_id: string; source_quote: string; block_id?: unknown }): string | null {
   if (row.block_id !== undefined && typeof row.block_id !== 'string') return null;
   const id = row.block_id === undefined ? undefined : `${row.source_id}:${row.block_id}`;
-  const quote = normalizeQuote(row.source_quote);
   const matches = state.blocks.filter(block => block.source_id === row.source_id
-    && (id === undefined || block.id === id) && normalizeQuote(block.text).includes(quote));
+    && (id === undefined || block.id === id) && hasExtractionCitation([block], row.source_quote));
   return matches.length === 1 ? matches[0].id : null;
 }
 
@@ -166,7 +169,7 @@ export async function executeDevelopmentSection(args: ExecuteDevelopmentSectionI
   if (args.module_identity && canonicalParsedJson(args.module_identity) !== canonicalParsedJson(moduleIdentity)) throw new DevelopmentError(409, 'module_changed', 'The frozen stage implementation changed. Start a new execution.');
   const promptIdentity = structuredClone(args.prompt_identity ?? { id: 'development-baseline-v1', instruction: '' });
   const prerequisiteIds: Partial<Record<DevelopmentSection, string>> = {};
-  const dependencies = SECTION_DEPENDENCIES[args.section];
+  const dependencies = args.reviewed ? [] : SECTION_DEPENDENCIES[args.section];
   if (Object.keys(args.prerequisites).some(section => !dependencies.includes(section as DevelopmentSection))) throw new DevelopmentError(422, 'invalid_prerequisite', 'Supply exactly the section dependencies.');
   for (const dependency of dependencies) {
     const prior = args.prerequisites[dependency];
@@ -174,7 +177,8 @@ export async function executeDevelopmentSection(args: ExecuteDevelopmentSectionI
     prerequisiteIds[dependency] = prior.output_id;
   }
   let state = sourceState(sources, documents);
-  if (args.section === 'matching_coverage') {
+  if (args.reviewed) state = structuredClone(args.reviewed.state);
+  else if (args.section === 'matching_coverage') {
     const gaps = args.prerequisites.gap_extraction!.local_state;
     state.gaps = structuredClone(gaps.gaps); state.needs = structuredClone(gaps.needs); state.need_gap_links = structuredClone(gaps.need_gap_links);
     state.tactics = structuredClone(args.prerequisites.tactic_extraction!.local_state.tactics);
@@ -183,64 +187,91 @@ export async function executeDevelopmentSection(args: ExecuteDevelopmentSectionI
   const complete: JsonCompletion = async request => {
     if (!request.role) throw new Error('Experiment completions require an explicit originating role.');
     if (mode === 'single_pass' && request.role !== 'proposer') throw new Error('Single pass cannot invoke omitted roles.');
-    const actual = { ...request, system: promptIdentity.instruction ? `${request.system}\n\nFrozen experiment instruction:\n${promptIdentity.instruction}` : request.system };
-    const response = await args.complete(actual);
+    let actual = request;
+    const response = await revisionCompletion(call => { actual = call; return args.complete(call); }, promptIdentity.instruction)(request);
     if (request.role === 'proposer' || request.role === 'reviser') {
       if (args.section === 'gap_extraction') {
         const rowSchema = request.purpose.startsWith('gap-proposer:') ? initialGapDraft : z.unknown();
         z.object({ gaps: z.array(rowSchema) }).parse(response);
       }
       if (args.section === 'tactic_extraction') z.object({ tactics: z.array(z.unknown()) }).parse(response);
-      if (args.section === 'matching_coverage') mappingReferenceReply.parse(response);
+      if (args.section === 'matching_coverage' && request.purpose === 'mapping-table-proposer') {
+        const parsed = mappingReferenceReply.safeParse(response);
+        if (!parsed.success) {
+          if (!parsed.error.issues.every(issue => issue.path.includes('references'))) throw parsed.error;
+          modelOutputs.push({ request: structuredClone(actual), response: structuredClone(response) });
+          throw new InvalidMappingCitation('Mapping references must contain valid supplied-record citations.');
+        }
+      }
     }
     modelOutputs.push({ request: structuredClone(actual), response: structuredClone(response) });
     return structuredClone(response);
   };
-  const ctx: ModuleContext = { workspace_id: 'development-isolated', actor: { name: 'Development experiment', function: 'evidence_lead' }, role: 'owner', run: args.recorder, execution_policy: mode, execution_scope: 'development', route: args.route ?? { stage: SECTION_STAGES[args.section], provider_id: 'injected', provider_label: 'Injected experiment completion', model: 'injected', auth: 'api_key', connected: true, params: { temperature: 0.2, max_tokens: 16000 }, fallbacks: [], degraded: false, reason: null }, complete, ai: true, replay: { evaluation: true, input: {}, facts: { documents, state: args.section === 'partial_splitting' ? { ...state, coverages: state.coverages.filter(coverage => coverage.overall !== 'not_relevant' && coverage.overall !== 'unassessed') } : state }, examples: [], module_id: moduleIdentity.id, module_version: moduleIdentity.version, prompt_version: promptIdentity.id } };
+  const ctx: ModuleContext = { workspace_id: 'development-isolated', actor: { name: 'Development experiment', function: 'evidence_lead' }, role: 'owner', run: args.recorder, execution_policy: mode, execution_scope: args.reviewed ? undefined : 'development', route: args.route ?? { stage: SECTION_STAGES[args.section], provider_id: 'injected', provider_label: 'Injected experiment completion', model: 'injected', auth: 'api_key', connected: true, params: { temperature: 0.2, max_tokens: 16000 }, fallbacks: [], degraded: false, reason: null }, complete, ai: true, replay: { evaluation: true, input: args.reviewed?.input ?? {}, facts: { documents, state: !args.reviewed && args.section === 'partial_splitting' ? { ...state, coverages: state.coverages.filter(coverage => coverage.overall !== 'not_relevant' && coverage.overall !== 'unassessed') } : state }, examples: [], module_id: moduleIdentity.id, module_version: moduleIdentity.version, prompt_version: promptIdentity.id } };
   let rawResult: ModuleResult<unknown>;
   let candidates: Record<string, unknown>[] = [];
   let status: DevelopmentSectionResult['generation_status'] = 'succeeded';
   let reason: string | null = null;
-  if (args.section === 'gap_extraction' || args.section === 'tactic_extraction') {
-    const stage = args.section === 'gap_extraction' ? gapExtractModule : tacticExtractModule;
-    const input = stage.inputSchema.parse({ document_ids: documents.map(document => document.id), dry_run: true });
-    rawResult = await withPromptVariant<ModuleResult<unknown>>('v1.0-baseline', () => stage.run(input, ctx));
-    stage.outputSchema.parse(rawResult.output);
-    const output = rawResult.output as { accepted: unknown[]; rejected: unknown[] };
-    candidates = extractionCandidates(args.section, mode === 'single_pass' ? rawResult.agentic?.unreviewed ?? [] : output.accepted, documents);
-    // Rejected candidates remain inspectable but invalid citations still fail the section.
-    extractionCandidates(args.section, output.rejected, documents);
-    if (!candidates.length && (output.rejected.length || rawResult.agentic?.withdrawn.length)) status = 'rejected';
-    projectExtraction(state, args.section, candidates, args.recorder.id);
-  } else if (args.section === 'matching_coverage') {
-    rawResult = await kgMappingModule.run(kgMappingModule.inputSchema.parse({ dry_run: true }), ctx);
-    const output = kgMappingModule.outputSchema.parse(rawResult.output);
-    const rows = (mode === 'single_pass' ? rawResult.agentic?.unreviewed ?? [] : output.accepted).map(row => mappingTableRowSchema.parse(row));
-    // Validate the commit-boundary citation rules even though evaluation never commits.
-    developmentMappingCoverages(state, output.rows, args.recorder.id);
-    state.coverages = developmentMappingCoverages(state, rows, args.recorder.id);
-    candidates = rows;
-    if (!rows.length && (output.rejected.length || output.withdrawn.length)) status = 'rejected';
-  } else {
-    const rows = args.prerequisites.matching_coverage!.candidates as MappingTableRow[];
-    const eligible = rows.filter(row => row.mapping_status === 'partially_addressed' && countingCoverages(state.coverages.filter(coverage => coverage.gap_id === row.gap_id && coverage.overall !== 'not_relevant' && coverage.overall !== 'unassessed'), state.tactics, state.expansions).length);
-    if (!eligible.length) {
-      status = 'not_applicable'; reason = 'No partially addressed gap has a completed, ongoing or planned counting tactic. Run matching and coverage with an eligible source tactic first.';
-      rawResult = { output: { proposals: [] }, summary: reason };
-    } else {
-      const results = [];
-      for (const row of eligible) {
-        const result = await partialSplitModule.run(partialSplitModule.inputSchema.parse({ gap_id: row.gap_id }), ctx);
-        const output = partialSplitModule.outputSchema.parse(result.output);
-        results.push(result);
-        const proposed = mode === 'single_pass' ? result.agentic?.unreviewed ?? [] : output.proposal ? [output.proposal] : [];
-        candidates.push(...proposed as Record<string, unknown>[]);
+  try {
+    if (args.section === 'gap_extraction' || args.section === 'tactic_extraction') {
+      const stage = args.section === 'gap_extraction' ? gapExtractModule : tacticExtractModule;
+      const input = stage.inputSchema.parse({ document_ids: documents.map(document => document.id), dry_run: true });
+      rawResult = await withPromptVariant<ModuleResult<unknown>>('v1.0-baseline', () => stage.run(input, ctx));
+      stage.outputSchema.parse(rawResult.output);
+      const output = rawResult.output as { accepted: unknown[]; rejected: unknown[] };
+      candidates = extractionCandidates(args.section, mode === 'single_pass' ? rawResult.agentic?.unreviewed ?? [] : output.accepted, documents);
+      // Rejected candidates remain inspectable but invalid citations still fail the section.
+      extractionCandidates(args.section, output.rejected, documents);
+      if (!candidates.length && (output.rejected.length || rawResult.agentic?.withdrawn.length)) status = 'rejected';
+      projectExtraction(state, args.section, candidates, args.recorder.id);
+    } else if (args.section === 'matching_coverage') {
+      rawResult = await kgMappingModule.run(kgMappingModule.inputSchema.parse({ ...args.reviewed?.input, dry_run: true }), ctx);
+      const output = kgMappingModule.outputSchema.parse(rawResult.output);
+      const rows = (mode === 'single_pass' ? rawResult.agentic?.unreviewed ?? [] : output.accepted).map(row => mappingTableRowSchema.parse(row));
+      // Validate the commit-boundary citation rules even though evaluation never commits.
+      developmentMappingCoverages(state, output.rows, args.recorder.id);
+      const assignments = developmentMappingCoverages(state, rows, args.recorder.id);
+      for (const assignment of assignments) {
+        const existing = state.coverages.find(row => row.gap_id === assignment.gap_id && row.tactic_id === assignment.tactic_id && (row.expansion_id ?? null) === assignment.expansion_id);
+        if (!existing) {
+          state.coverages.push(assignment);
+        } else if (assignment.overall !== 'not_relevant' && canAssessExpansionPlaceholder(existing)) {
+          Object.assign(existing, {
+            overall: assignment.overall, overall_rationale: assignment.overall_rationale, dimensions: assignment.dimensions,
+            assessment_origin: assignment.assessment_origin, assessed_basis: assessmentBasis(state, existing),
+            confirmed_requirement_basis: null, review_version: assignment.id, stale: false, needs_review: false,
+          });
+        }
       }
-      rawResult = { output: { proposals: candidates }, summary: `${candidates.length} isolated split proposal(s)`, agentic: { proposed: results.flatMap(result => result.agentic?.proposed ?? []), unreviewed: results.flatMap(result => result.agentic?.unreviewed ?? []), judged: results.flatMap(result => result.agentic?.judged ?? []), withdrawn: results.flatMap(result => result.agentic?.withdrawn ?? []) } };
-      if (!candidates.length) status = 'rejected';
-      // Preserve the original per-gap stage results alongside aggregated output.
-      (rawResult.output as { proposals: unknown[]; stage_results?: unknown[] }).stage_results = results;
+      candidates = rows;
+      if (!rows.length && (output.rejected.length || output.withdrawn.length)) status = 'rejected';
+    } else {
+      const rows = (args.prerequisites.matching_coverage?.candidates ?? []) as MappingTableRow[];
+      const eligible = args.reviewed ? [partialSplitModule.inputSchema.parse(args.reviewed.input)] : rows.filter(row => row.mapping_status === 'partially_addressed' && countingCoverages(state.coverages.filter(coverage => coverage.gap_id === row.gap_id && coverage.overall !== 'not_relevant' && coverage.overall !== 'unassessed'), state.tactics, state.expansions).length);
+      if (!eligible.length) {
+        status = 'not_applicable'; reason = 'No partially addressed gap has a completed, ongoing or planned counting tactic. Run matching and coverage with an eligible source tactic first.';
+        rawResult = { output: { proposals: [] }, summary: reason };
+      } else {
+        const results = [];
+        for (const row of eligible) {
+          const result = await partialSplitModule.run(partialSplitModule.inputSchema.parse({ gap_id: row.gap_id }), ctx);
+          const output = partialSplitModule.outputSchema.parse(result.output);
+          results.push(result);
+          const proposed = mode === 'single_pass' ? result.agentic?.unreviewed ?? [] : output.proposal ? [output.proposal] : [];
+          candidates.push(...proposed as Record<string, unknown>[]);
+        }
+        rawResult = { output: { proposals: candidates }, summary: `${candidates.length} isolated split proposal(s)`, agentic: { proposed: results.flatMap(result => result.agentic?.proposed ?? []), unreviewed: results.flatMap(result => result.agentic?.unreviewed ?? []), judged: results.flatMap(result => result.agentic?.judged ?? []), withdrawn: results.flatMap(result => result.agentic?.withdrawn ?? []) } };
+        if (!candidates.length) status = 'rejected';
+        // Preserve the original per-gap stage results alongside aggregated output.
+        (rawResult.output as { proposals: unknown[]; stage_results?: unknown[] }).stage_results = results;
+      }
     }
+  } catch (error) {
+    if (!(error instanceof InvalidMappingCitation) && !(error instanceof IncompleteMappingCitation) && !(error instanceof DevelopmentError && error.code === 'invalid_citation')) throw error;
+    status = 'rejected';
+    reason = error.message;
+    rawResult = { output: { rejected: true }, summary: reason };
+    candidates = [];
   }
   const payload: Omit<DevelopmentSectionResult, 'output_id'> = { section: args.section, mode, generation_status: status, review_status: 'unreviewed', reason, output: rawResult.output, candidates, raw_result: rawResult, model_outputs: modelOutputs, local_state: state, source_identity: sourceIdentity, prerequisite_ids: prerequisiteIds, trace_id: args.recorder.id, module_identity: moduleIdentity, prompt_identity: promptIdentity, omitted_roles: mode === 'single_pass' ? ['critic', 'reviser', 'internal_judge'] : [] };
   return { ...payload, output_id: developmentOutputIdentity(payload) };

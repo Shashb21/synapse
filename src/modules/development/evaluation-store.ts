@@ -13,7 +13,7 @@ import type { LlmRequest } from '@/modules/llm/provider';
 export type EvaluationStatus = 'queued' | 'running' | 'sending' | 'received' | 'succeeded' | 'failed' | 'needs_attention';
 export type ReferenceItem = { id: string; answer: unknown };
 export type EvaluationManifest = {
-  version: 1; execution_id: string; attempt_id: string; output_id: string; section: DevelopmentSection;
+  version: 1 | 2; execution_id: string; attempt_id: string; output_id: string; section: DevelopmentSection;
   profile: EvaluationProfile; criteria: Criterion[]; config: EvaluationConfig; route: FrozenRoute | null;
   generation: ExecutionManifest; output: DevelopmentSectionResult; sources: DevelopmentDocument[]; references: DevelopmentDocument[];
   reference_items: ReferenceItem[]; reference_issues: string[]; reference_requested: boolean;
