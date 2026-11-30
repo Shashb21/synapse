@@ -39,6 +39,34 @@ describe("KAN-68 QA polish", () => {
     expect(chart).toMatch(/hydrated \? readPalette\(\) : FALLBACK/);
   });
 
+  it("uses blue intensity for timeline priorities while keeping conflicts red", () => {
+    // SVG attributes are serialised directly for PNG export, so the literals
+    // must carry the same semantic distinction as the hydrated CSS palette.
+    expect(FALLBACK).toMatchObject({
+      high: "#0a66d6",
+      medium: "#5c98dd",
+      low: "#a8c9ef",
+      conflict: "#d70015",
+    });
+    expect(PALETTE_TOKENS).toMatchObject({
+      high: "--timeline-priority-high",
+      medium: "--timeline-priority-medium",
+      low: "--timeline-priority-low",
+      conflict: "--destructive",
+    });
+  });
+
+  it("uses neutral priority bars in the gaps workbench, never status hues", () => {
+    const workbench = src("src/components/gaps-workbench.tsx");
+    const priorityChip = workbench.slice(
+      workbench.indexOf("function PriorityChip"),
+      workbench.indexOf("\nfunction SortHeader"),
+    );
+    expect(workbench).toContain('import { PriorityBars } from "@/components/matrix/bands";');
+    expect(priorityChip).toContain("<PriorityBars band={priority.band} />");
+    expect(priorityChip).not.toMatch(/(?:rose|amber|blue|stone)-(?:50|100|200|300|500|800)/);
+  });
+
   it("an action dialog remounts a field whose default changed instead of changing it in place", () => {
     // Base UI warns when an uncontrolled FieldControl's defaultValue changes (Type scores, then refresh).
     const dialog = src("src/components/platform/action-dialog.tsx");
