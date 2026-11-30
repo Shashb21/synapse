@@ -2,7 +2,7 @@ import { stageWrite, staleStage } from "@/modules/kernel/stage-publication";
 import { customerErrorMessage, DemoRecordingWriteError, TrustedApplicationError } from "@/modules/kernel/stage-errors";
 import { DemoReplayMissError } from "@/lib/demo/replay";
 import { queueSourceComparison } from "@/lib/ingest/compare-source";
-import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db, ensurePlatformSchema } from "@/modules/kernel/db";
 import { inEvaluationIsolation } from "@/modules/kernel/evaluation-isolation";
@@ -434,18 +434,19 @@ export async function parsedDocument(id: string): Promise<ParsedDocumentRecord |
 export async function currentSourceParses(scope: { file_ids?: string[]; document_ids?: string[] } = {}) {
   await ensurePlatformSchema([SOURCE_FILES_DDL, PARSED_DOCUMENTS_DDL]);
   const { id, file_id, source_id, parsed_at, parser, parser_version, duration_ms } = parsedDocuments;
-  const currentFile = and(eq(sourceFiles.id, file_id), eq(sourceFiles.source_id, source_id));
+  const missingOrCurrentFile = or(isNull(sourceFiles.id), eq(sourceFiles.source_id, source_id));
   // A reset or import can reuse a source ID. Ignore history from before this source was created.
   const currentSource = and(eq(iegp.sources.id, source_id), gte(parsed_at, iegp.sources.ingested_at));
   const selected = scope.document_ids
     ? await db().select({ id, source_id }).from(parsedDocuments)
-        .innerJoin(sourceFiles, currentFile).innerJoin(iegp.sources, currentSource)
-        .where(inArray(id, scope.document_ids))
+        .leftJoin(sourceFiles, eq(sourceFiles.id, file_id)).innerJoin(iegp.sources, currentSource)
+        .where(and(inArray(id, scope.document_ids), missingOrCurrentFile))
     : undefined;
   const headers = await db()
     .selectDistinctOn([source_id], { id, file_id, source_id, parsed_at, parser, parser_version, duration_ms })
-    .from(parsedDocuments).innerJoin(sourceFiles, currentFile).innerJoin(iegp.sources, currentSource)
+    .from(parsedDocuments).leftJoin(sourceFiles, eq(sourceFiles.id, file_id)).innerJoin(iegp.sources, currentSource)
     .where(and(
+      missingOrCurrentFile,
       selected && inArray(source_id, selected.map(row => row.source_id)),
       scope.file_ids && inArray(file_id, scope.file_ids),
     ))
