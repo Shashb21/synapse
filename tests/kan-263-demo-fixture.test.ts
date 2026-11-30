@@ -51,7 +51,7 @@ describe("KAN-263 approved fictional fixture", () => {
       stage: "S3", module: tacticExtractModule, purpose: "tactic-proposer", replyKey: "tactics",
       blockRule: "- block_id: the ID of the block containing the full quotation.\n",
     },
-  ] as const)("$stage refuses the current extraction request with fresh IDs and preserves the historical reply", async ({
+  ] as const)("$stage refuses the current extraction request with fresh IDs and replays only exact prompts", async ({
     stage, module, purpose, replyKey, blockRule,
   }) => {
     vi.stubEnv("SYNAPSE_TEST_STUB_LLM", "0");
@@ -110,17 +110,14 @@ describe("KAN-263 approved fictional fixture", () => {
       })).rejects.toMatchObject({ code: "demo_replay_miss", status: 409 });
       expect(demoAsk).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ user: expect.stringContaining("[block_id=block-1]") }));
 
-      // Compare the exact pre-KAN-250 request for this short document. Its body
-      // had the same headings and text without the generated block annotations.
+      // Removing current source-block annotations does not reconstruct the
+      // historical prompt: replay intentionally requires the entire request.
       const [request] = ask.mock.calls[0]!;
       currentRequests.push({ ...request, stage });
       const user = doc.blocks.reduce((prompt, { heading, id }) =>
         prompt.replace(`## ${heading} [block_id=${id}]\n`, `## ${heading}\n`), request.user);
       const system = request.system.replace(blockRule, "").replace(',"block_id":""', "");
-      const historicalReply = extractJsonObject(replayReply({ ...request, stage, user, system })) as Record<string, unknown>;
-      expect(historicalReply[replyKey]).toHaveLength(11);
-      expect(() => replayReply({ ...request, stage, user })).toThrow(DemoReplayMissError);
-      expect(() => replayReply({ ...request, stage, system })).toThrow(DemoReplayMissError);
+      expect(() => replayReply({ ...request, stage, user, system })).toThrow(DemoReplayMissError);
     }
 
     // Evaluation prompts keep the original block IDs and are exact as written.
