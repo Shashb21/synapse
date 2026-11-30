@@ -9,7 +9,7 @@ export type AcceptedContext = ReturnType<typeof acceptedIdeationContexts>[number
 
 /** Show recorded requirements, unknowns and priority independently of AI and proposals. */
 export function IdeationBrief({ brief }: { brief: IdeationGapBrief }) {
-  return <section aria-label="Evidence brief" className="grid gap-2 border-t border-border pt-2 text-[12px]">
+  return <section aria-label="Evidence brief" className="grid gap-2 border-t border-border pt-2 text-callout">
     <h3 className="font-medium">Evidence brief</h3>
     <p>Priority rationale: {brief.priority?.rationale || "Not recorded"}{brief.priority?.needs_review ? " · Priority needs review" : ""}</p>
     <p>Requirement basis: {brief.requirements.confirmed ? "Human confirmed" : "Needs human confirmation"}{brief.requirements.source_changed ? " · Sources changed" : ""}. Suggested requirements need human confirmation.</p>
@@ -49,7 +49,7 @@ export function IdeationBrief({ brief }: { brief: IdeationGapBrief }) {
 /** Keep unresolved outcomes visible even when a run produced no candidates. */
 export function IdeationOutcome({ outcome }: { outcome?: IdeationGapOutcome }) {
   if (!outcome || outcome.status === "options") return null;
-  return <div role="note" className="grid gap-1 text-[12px]">
+  return <div role="note" className="grid gap-1 text-callout">
     <p className="font-medium">{outcome.status === "no_timely_option" ? "No timely option" : "No credible option"}</p>
     <p>{outcome.explanation}</p><p>The evidence need remains unresolved. Recorded coverage is unchanged.</p>
   </div>;
@@ -66,7 +66,7 @@ export function RecommendationReasoning({ recommendation, conditions = [], contr
   const displayedContribution = recommendation?.incremental_contribution || contribution?.trim();
   const displayedComparison = recommendation?.alternatives_rationale || comparison?.trim();
   if (!recommendation && !checks.length && !displayedContribution && !displayedComparison) return null;
-  return <div aria-label="Option reasoning and checks" className="grid gap-1 text-[12px]">
+  return <div aria-label="Option reasoning and checks" className="grid gap-1 text-callout">
     {recommendation ? <p>Remaining need: {recommendation.remaining_need}</p> : null}
     {displayedContribution ? <p>Additional contribution: {displayedContribution}</p> : null}
     {displayedComparison ? <p>Relevant alternatives: {displayedComparison}</p> : null}
@@ -80,7 +80,7 @@ export function RecommendationReasoning({ recommendation, conditions = [], contr
 /** Match the exact accepted work scope so child conditions never become parent conditions. */
 export function AcceptedIdeationContext({ contexts, tacticId, expansionId, gapId }: { contexts: AcceptedContext[]; tacticId: string; expansionId?: string | null; gapId?: string }) {
   const rows = contexts.filter(row => row.tactic_id === tacticId && (row.expansion_id ?? null) === (expansionId ?? null) && (!gapId || row.gap_id === gapId));
-  return <>{rows.map(row => <section key={row.proposal_id} aria-label="Accepted option context" className="grid gap-1 border-t border-border pt-2 text-[12px]">
+  return <>{rows.map(row => <section key={row.proposal_id} aria-label="Accepted option context" className="grid gap-1 border-t border-border pt-2 text-callout">
     <p>Accepted {row.proposal_kind === "reuse" ? "reuse · no additional work; coverage review requested" : row.proposal_kind === "expansion" ? "expansion · added work" : "new activity"} · <Link href="/ideation">Source proposal {row.proposal_id}</Link></p>
     <RecommendationReasoning recommendation={row.recommendation} conditions={row.conditions} />
     {row.comparative_rationale ? <p>Comparison: {row.comparative_rationale}</p> : null}

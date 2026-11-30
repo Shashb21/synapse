@@ -194,9 +194,9 @@ function UploadForm({ demoOptions, identity, target = CUSTOMER_STAGE_TARGET }: U
   return (
     <div className="grid gap-3">
       <fieldset className="grid gap-1">
-        <legend className="text-[11px] text-muted-foreground">Demo pack</legend>
+        <legend className="text-caption text-muted-foreground">Demo pack</legend>
         {demoOptions.map((option) => (
-          <label key={option.id} className="flex items-center gap-2 text-[12px] text-foreground">
+          <label key={option.id} className="flex items-center gap-2 text-callout text-foreground">
             <input
               type="checkbox"
               checked={picked.includes(option.id)}
@@ -207,22 +207,22 @@ function UploadForm({ demoOptions, identity, target = CUSTOMER_STAGE_TARGET }: U
               }
             />
             <span className="min-w-0 truncate">{option.title}</span>
-            <span className="text-[11px] text-muted-foreground">{option.filename}</span>
+            <span className="text-caption text-muted-foreground">{option.filename}</span>
           </label>
         ))}
       </fieldset>
 
       <div className="grid gap-2 border-t border-border pt-3">
-        <p className="text-[11px] text-muted-foreground">Or paste a source</p>
+        <p className="text-caption text-muted-foreground">Or paste a source</p>
         <div className="grid gap-2 sm:grid-cols-2">
-          <label className="grid gap-1 text-[11px] text-muted-foreground">
+          <label className="grid gap-1 text-caption text-muted-foreground">
             Title
             <Input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Advisory board notes" />
           </label>
-          <label className="grid gap-1 text-[11px] text-muted-foreground">
+          <label className="grid gap-1 text-caption text-muted-foreground">
             Source type
             <select
-              className="h-8 rounded-lg border border-input bg-transparent px-2 text-[12px] text-foreground"
+              className="h-8 rounded-lg border border-input bg-transparent px-2 text-callout text-foreground"
               value={sourceType}
               onChange={(event) => setSourceType(event.target.value as SourceType)}
             >
@@ -247,7 +247,7 @@ function UploadForm({ demoOptions, identity, target = CUSTOMER_STAGE_TARGET }: U
         </Button>
       </div>
       {checkRequired ? <Button type="button" size="sm" variant="outline" onClick={() => window.location.reload()}>Check source list</Button> : null}
-      {message ? <p role="status" className="text-[11px] text-muted-foreground">{message}</p> : null}
+      {message ? <p role="status" className="text-caption text-muted-foreground">{message}</p> : null}
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
     </div>
   );

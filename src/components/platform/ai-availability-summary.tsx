@@ -7,7 +7,7 @@ export function AiAvailabilitySummary({ input }: { input: AiSummaryInput }) {
   return (
     <section aria-labelledby="ai-availability" className="min-w-0 border border-border bg-card p-4 rounded-lg" data-testid="ai-availability-summary">
       <h2 id="ai-availability" className="text-base font-semibold text-foreground">AI availability</h2>
-      <dl className="mt-2 grid gap-2 text-[12px] sm:grid-cols-[7rem_minmax(0,1fr)] [&_dd]:min-w-0 [&_dd]:break-words">
+      <dl className="mt-2 grid gap-2 text-callout sm:grid-cols-[7rem_minmax(0,1fr)] [&_dd]:min-w-0 [&_dd]:break-words">
         <dt className="text-muted-foreground">Master switch</dt><dd>{summary.master}</dd>
         <dt className="text-muted-foreground">AI sections</dt><dd>{summary.sections}</dd>
         <dt className="text-muted-foreground">Customer access</dt><dd>{summary.customer}</dd>

@@ -157,14 +157,14 @@ export function AudienceView({ workspaceKey, initialState }: { workspaceKey: str
       })}
       {readUnavailable ? <p role="status" className="absolute left-3 top-3 z-10 max-w-md border border-border bg-background p-3 text-sm">The latest presentation could not load. The last slide remains visible while we reconnect. Ask the presenter to check the room if this continues.</p> : null}
       {ended ? (
-        <div className="absolute inset-0 grid place-items-center bg-black text-[13px] text-white/70" data-testid="audience-ended">
+        <div className="absolute inset-0 grid place-items-center bg-black text-body text-white/70" data-testid="audience-ended">
           End of slide show.
         </div>
       ) : null}
       <button
         type="button"
         onClick={() => void document.documentElement.requestFullscreen?.().catch(() => undefined)}
-        className="absolute right-3 top-3 inline-flex items-center gap-1.5 rounded-md border border-border bg-background/80 px-2 py-1 text-[12px] text-muted-foreground opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100"
+        className="absolute right-3 top-3 inline-flex items-center gap-1.5 rounded-md border border-border bg-background/80 px-2 py-1 text-callout text-muted-foreground opacity-0 transition-opacity hover:opacity-100 focus-visible:opacity-100"
         title="Full screen (F)"
       >
         <Maximize className="size-3.5" aria-hidden /> Full screen
