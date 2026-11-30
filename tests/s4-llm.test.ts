@@ -785,6 +785,29 @@ describe("S4 on the model path", () => {
     expect(output.rows.find((row) => row.gap_id === b)).toMatchObject({ tactic_ids: [t1], mapping_status: "partially_addressed" });
   });
 
+  it("reuses an unchanged row's critic evidence while revising its sibling", async () => {
+    const [a, b] = gapIds as [string, string];
+    const [t1] = tacticIds as [string, string];
+    let criticRounds = 0;
+    const { ctx, calls } = context((call) => {
+      if (call.purpose === "mapping-table-critic") {
+        criticRounds += 1;
+        return reviewsFor(call, (id) => (criticRounds === 1 && id === b ? "revise" : "keep"));
+      }
+      if (call.purpose === "mapping-table-judge") return verdictsFor(call);
+      return { rows: gapIdsOf(call).map((id) => (id === b && criticRounds ? mapped(id, t1, "partial", "revised B") : unmapped(id))) };
+    });
+
+    await kgMappingModule.run(input(), ctx);
+
+    const critics = calls.filter((call) => call.purpose === "mapping-table-critic");
+    expect(critics).toHaveLength(2);
+    expect(rowIdsOf(critics[1]!)).toEqual([b]);
+    const judged = calls.find((call) => call.purpose === "mapping-table-judge")!;
+    const judgedA = (judged.body.rows as { gap: { id: string }; last_review?: unknown }[]).find((row) => row.gap.id === a)!;
+    expect(judgedA.last_review).toMatchObject({ verdict: "keep" });
+  });
+
   it("omits stale critic evidence when replay's third revision changes a row", async () => {
     const [a, b] = gapIds as [string, string];
     const [t1] = tacticIds as [string, string];

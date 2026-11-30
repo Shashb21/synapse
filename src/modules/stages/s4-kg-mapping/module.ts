@@ -869,9 +869,9 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
           }
           // The critic is a model: its drops are conceded and its revisions answered.
           const dropped = new Set(critiques.filter((c) => c.verdict === "drop").map((c) => c.subject));
-          const kept = previous
-            .filter((row) => !dropped.has(row.gap_id))
-            .map((row) => ({ ...row, review: reviewByGap.get(row.gap_id) ?? row.review }));
+          // Critic reviews are evidence about a row, not part of the proposal.
+          // Keeping them out of candidates preserves the kernel's revision hash.
+          const kept = previous.filter((row) => !dropped.has(row.gap_id));
           const objections = new Map(
             critiques
               .filter((c) => c.verdict === "revise" && kept.some((row) => row.gap_id === c.subject))
@@ -883,7 +883,7 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
             const revisions = await completeProposals(shared, [...objections.keys()], byId, objections);
             next = kept.map((row) => {
               const revised = revisions.get(row.gap_id);
-              return revised ? { ...revised, review: row.review } : row;
+              return revised ?? row;
             });
           }
           return next;
@@ -898,8 +898,23 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
             score: 50,
           }));
         }
-        const reviews = await completeReviews(shared, rows, "review",
-          request => llmReviews(shared, { ...request, round }), combineReviews);
+        // The kernel invokes a critic for every surviving candidate each round.
+        // Reuse evidence for byte-for-byte unchanged rows, and only ask the
+        // model to review new revisions. The kernel still receives a critique
+        // for every row and therefore retains its generic dialogue contract.
+        const reviews = new Map<string, Review>();
+        const pending = rows.filter((row) => {
+          const cached = reviewByCandidate.get(reviewEvidenceKey(row));
+          if (!cached) return true;
+          reviews.set(row.gap_id, cached);
+          reviewByGap.set(row.gap_id, cached);
+          return false;
+        });
+        if (pending.length > 0) {
+          const received = await completeReviews(shared, pending, "review",
+            request => llmReviews(shared, { ...request, round }), combineReviews);
+          for (const [gapId, review] of received) reviews.set(gapId, review);
+        }
         return rows.map((row) => {
           const review = reviews.get(row.gap_id)!;
           reviewByGap.set(row.gap_id, review);
