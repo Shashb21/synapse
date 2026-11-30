@@ -50,8 +50,33 @@ function* outerElements(xml: string, names: readonly string[]) {
   }
 }
 
+const SUPPORTED_WORD_COMPATIBILITY_PREFIXES = new Set(["wps"]);
+
+/** Check whether every required markup prefix is supported by this text extractor. */
+function supportsWordCompatibilityChoice(xml: string): boolean {
+  const openingTag = /^<mc:Choice\b[^>]*>/.exec(xml)?.[0] ?? "";
+  const prefixes = (xmlAttribute(openingTag, "Requires") ?? "").trim().split(/\s+/).filter(Boolean);
+  return prefixes.length > 0 && prefixes.every((prefix) => SUPPORTED_WORD_COMPATIBILITY_PREFIXES.has(prefix));
+}
+
+/** Keep one supported Office compatibility branch rather than reading duplicate fallbacks. */
+function selectWordCompatibilityBranches(xml: string): string {
+  let cursor = 0;
+  let selected = "";
+  for (const alternate of outerElements(xml, ["mc:AlternateContent"])) {
+    selected += xml.slice(cursor, alternate.start);
+    const branches = [...outerElements(alternate.contents, ["mc:Choice", "mc:Fallback"])];
+    const choice = branches.find((branch) => branch.name === "mc:Choice" && supportsWordCompatibilityChoice(branch.xml));
+    const fallback = branches.find((branch) => branch.name === "mc:Fallback");
+    selected += selectWordCompatibilityBranches((choice ?? fallback)?.contents ?? "");
+    cursor = alternate.end;
+  }
+  return selected + xml.slice(cursor);
+}
+
 /** Keep body runs together and report text-box paragraphs separately. */
 function wordParagraph(contents: string): { body: string; textBoxParagraphs: string[] } {
+  contents = selectWordCompatibilityBranches(contents);
   const textBoxParagraphs: string[] = [];
   let cursor = 0;
   let body = "";

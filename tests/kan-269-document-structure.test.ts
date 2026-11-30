@@ -136,6 +136,47 @@ describe("KAN-269 document structure extraction", () => {
     expect(document.extraction_warnings).toEqual([expect.stringMatching(/non-text Word objects/i)]);
   });
 
+  it("extracts one text box from Word compatibility alternatives", async () => {
+    const buffer = await officeZip({
+      "word/document.xml": '<w:document><w:body><w:p><w:r><w:t>Before </w:t></w:r><w:r><w:drawing><mc:AlternateContent><mc:Choice Requires="wps"><wps:txbx><w:txbxContent><w:p><w:r><w:t>Coverage 34%</w:t></w:r></w:p></w:txbxContent></wps:txbx></mc:Choice><mc:Fallback><v:shape><w:txbxContent><w:p><w:r><w:t>Coverage 34%</w:t></w:r></w:p></w:txbxContent></v:shape></mc:Fallback></mc:AlternateContent></w:drawing></w:r><w:r><w:t>after</w:t></w:r></w:p></w:body></w:document>',
+    });
+
+    const document = await parseLocalDocument({ filename: "alternate-text-box.docx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["Before after", "Coverage 34%"]);
+  });
+
+  it("selects the first fully supported Word compatibility choice", async () => {
+    const textBox = (text: string) => `<wps:txbx><w:txbxContent><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:txbxContent></wps:txbx>`;
+    const buffer = await officeZip({
+      "word/document.xml": `<w:document><w:body><w:p><w:r><w:drawing><mc:AlternateContent><mc:Choice Requires="wps unsupported">${textBox("Partial choice")}</mc:Choice><mc:Choice Requires="wps">${textBox("Supported choice")}</mc:Choice><mc:Fallback>${textBox("Fallback")}</mc:Fallback></mc:AlternateContent></w:drawing></w:r></w:p></w:body></w:document>`,
+    });
+
+    const document = await parseLocalDocument({ filename: "supported-choice.docx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["Supported choice"]);
+  });
+
+  it("uses the fallback when Word compatibility choices are unsupported", async () => {
+    const buffer = await officeZip({
+      "word/document.xml": '<w:document><w:body><w:p><w:r><w:drawing><mc:AlternateContent><mc:Choice Requires="unsupported"><wps:txbx><w:txbxContent><w:p><w:r><w:t>Unsupported choice</w:t></w:r></w:p></w:txbxContent></wps:txbx></mc:Choice><mc:Fallback><v:shape><w:txbxContent><w:p><w:r><w:t>Fallback text</w:t></w:r></w:p></w:txbxContent></v:shape></mc:Fallback></mc:AlternateContent></w:drawing></w:r></w:p></w:body></w:document>',
+    });
+
+    const document = await parseLocalDocument({ filename: "fallback-choice.docx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["Fallback text"]);
+  });
+
+  it("normalizes nested Word compatibility alternatives before extracting text", async () => {
+    const buffer = await officeZip({
+      "word/document.xml": '<w:document><w:body><w:p><w:r><w:drawing><mc:AlternateContent><mc:Choice Requires="wps"><wps:txbx><w:txbxContent><w:p><w:r><w:t>Outer </w:t></w:r><mc:AlternateContent><mc:Choice Requires="unsupported"><w:r><w:t>wrong</w:t></w:r></mc:Choice><mc:Fallback><w:r><w:t>fallback</w:t></w:r></mc:Fallback></mc:AlternateContent></w:p></w:txbxContent></wps:txbx></mc:Choice><mc:Fallback><v:shape><w:txbxContent><w:p><w:r><w:t>Outer fallback</w:t></w:r></w:p></w:txbxContent></v:shape></mc:Fallback></mc:AlternateContent></w:drawing></w:r></w:p></w:body></w:document>',
+    });
+
+    const document = await parseLocalDocument({ filename: "nested-choice.docx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["Outer fallback"]);
+  });
+
   it("decodes UTF-16 text and preserves Word tabs and line breaks", async () => {
     const utf16 = await parseLocalDocument({
       filename: "international.txt",
