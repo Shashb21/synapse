@@ -366,11 +366,16 @@ it.each(['matching_coverage', 'partial_splitting'] as const)('includes the selec
   const f = await fixture(section), evaluation = (await (await create(f)).json()).evaluation;
   const state = evaluation.manifest.output.local_state;
   const parent = state.tactics[0], gap = state.gaps[0];
+  const studyScope = { population: 'Adults with asthma', intervention: 'A fictional therapy',
+    comparator: 'Standard care', outcomes: 'Symptom burden', geography: 'Scotland',
+    data_source: 'A fictional registry', study_design: 'Retrospective cohort' };
+  Object.assign(parent, studyScope, { description: 'DO_NOT_SHOW' });
   state.expansions = [{ id: 'child', tactic_id: parent.id, gap_ids: [gap.id], status: 'planned',
     scope: { name: 'Child scope', evidence_question: 'Which patients benefit?', study_design: 'Cohort', critic_note: 'DO_NOT_SHOW' }, history: ['DO_NOT_SHOW'] }];
   if (section === 'matching_coverage') evaluation.manifest.output.candidates[0].mappings[0].tactic_id = 'child';
   else evaluation.manifest.output.candidates[0].addressed_tactic_ids = ['child'];
   const evidence = JSON.parse(JSON.stringify(blindEvaluationEvidence(evaluation.manifest, true, false)));
+  expect(evidence.subjects.tactics).toContainEqual(expect.objectContaining({ id: parent.id, ...studyScope }));
   expect(evidence.subjects.expansions).toContainEqual(expect.objectContaining({ id: 'child', parent_tactic_id: parent.id, scope: expect.objectContaining({ study_design: 'Cohort' }) }));
   expect(evidence.subjects.supporting_records).toContainEqual(expect.objectContaining({ entity_type: 'source', entity_id: state.sources[0].id, excerpt: expect.any(String) }));
   expect(JSON.stringify(evidence)).not.toContain('DO_NOT_SHOW');

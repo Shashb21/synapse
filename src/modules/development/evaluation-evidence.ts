@@ -72,7 +72,13 @@ export function blindEvaluationEvidence(manifest: Pick<EvaluationManifest, 'sect
       expansions, ...(splitEvidence ? { split_evidence: splitEvidence } : {}),
       supporting_records: suppliedJudgementRecords(state, [...gapIds]).map(({ entity_type, entity_id, title, excerpt }) => ({ entity_type, entity_id, title, excerpt })),
       gaps: gaps.map(({ id, name, statement, domain }) => ({ id, name, statement, domain })),
-      tactics: state.tactics.filter(tactic => tacticIds.has(tactic.id)).map(({ id, name, evidence_question, type, status }) => ({ id, name, evidence_question, type, status })),
+      tactics: state.tactics.filter(tactic => tacticIds.has(tactic.id)).map(({
+        id, name, evidence_question, type, status, population, intervention, comparator,
+        outcomes, geography, data_source, study_design,
+      }) => ({
+        id, name, evidence_question, type, status, population, intervention, comparator,
+        outcomes, geography, data_source, study_design,
+      })),
     } : {},
     reference_items: useReference ? manifest.reference_items : [],
   };
