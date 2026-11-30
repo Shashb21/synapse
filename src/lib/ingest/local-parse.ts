@@ -90,18 +90,35 @@ function wordGridValue(properties: string, property: "gridBefore" | "gridSpan", 
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
+/** Read Word row properties from the start of a table row. */
+function wordRowProperties(row: string): string {
+  return /^\s*<w:trPr\b[^>]*>([\s\S]*?)<\/w:trPr>/.exec(row)?.[1] ?? "";
+}
+
+/** Identify Word rows explicitly configured to repeat as table headers. */
+function isWordHeaderRow(row: string): boolean {
+  const marker = /<w:tblHeader(?=[\s/>])[^>]*>/.exec(wordRowProperties(row))?.[0];
+  if (!marker) return false;
+  const value = xmlAttribute(marker, "w:val")?.trim();
+  return value === undefined || value === "true" || value === "1" || value === "on";
+}
+
 /** Read each Office cell once and track its starting and ending grid column. */
 function officeRowCells(row: string, namespace: "a" | "w"): OfficeCell[] {
-  const cells = new RegExp(`<${namespace}:tc\\b[^>]*>([\\s\\S]*?)</${namespace}:tc>`, "g");
-  const rowProperties = /^\s*<w:trPr\b[^>]*>([\s\S]*?)<\/w:trPr>/.exec(row)?.[1] ?? "";
-  let column = namespace === "w" ? wordGridValue(rowProperties, "gridBefore", 0) : 0;
-  return [...row.matchAll(cells)].map((match) => {
-    const contents = match[1] ?? "";
-    // PowerPoint already represents each covered grid slot with a cell element.
-    const cellProperties = /^\s*<w:tcPr\b[^>]*>([\s\S]*?)<\/w:tcPr>/.exec(contents)?.[1] ?? "";
-    const span = namespace === "w" ? wordGridValue(cellProperties, "gridSpan", 1) : 1;
+  const cells = new RegExp(`(<${namespace}:tc(?=[\\s/>])[^>]*?)(?:/>|>([\\s\\S]*?)</${namespace}:tc\\s*>)`, "g");
+  let column = namespace === "w" ? wordGridValue(wordRowProperties(row), "gridBefore", 0) : 0;
+  return [...row.matchAll(cells)].map(([, tag = "", contents = ""]) => {
+    let span = 1;
+    if (namespace === "w") {
+      const cellProperties = /^\s*<w:tcPr\b[^>]*>([\s\S]*?)<\/w:tcPr>/.exec(contents)?.[1] ?? "";
+      span = wordGridValue(cellProperties, "gridSpan", 1);
+    } else {
+      const slideSpan = Number(xmlAttribute(tag, "gridSpan"));
+      if (Number.isSafeInteger(slideSpan) && slideSpan > 0) span = slideSpan;
+    }
     const cell = { column, endColumn: column + span, paragraphs: paragraphsIn(contents, namespace) };
-    column = cell.endColumn;
+    // PowerPoint stores a continuation cell for each additional grid slot.
+    column += namespace === "w" ? span : 1;
     return cell;
   });
 }
@@ -115,11 +132,21 @@ function officeTableBlocks(
 ): Omit<ParsedBlock, "id">[] {
   const rowPattern = new RegExp(`<${namespace}:tr\\b[^>]*>([\\s\\S]*?)</${namespace}:tr>`, "g");
   const rows = [...xml.matchAll(rowPattern)];
-  const header = officeRowCells(rows[0]?.[1] ?? "", namespace);
+  const firstRow = rows[0]?.[1] ?? "";
+  const slideProperties = namespace === "a" ? /<a:tblPr(?=[\s/>])[^>]*>/.exec(xml)?.[0] ?? "" : "";
+  const headerRowFlag = xmlAttribute(slideProperties, "firstRow")?.trim();
+  const headerColumnFlag = xmlAttribute(slideProperties, "firstCol")?.trim();
+  const hasHeaderRow = namespace === "w" ? isWordHeaderRow(firstRow) : headerRowFlag === "1" || headerRowFlag === "true";
+  const hasHeaderColumn = headerColumnFlag === "1" || headerColumnFlag === "true";
+  const firstCells = officeRowCells(firstRow, namespace);
+  const header = hasHeaderRow ? firstCells : [];
+  let isHeaderRow = hasHeaderRow;
 
   return rows.flatMap((row, rowIndex) => {
-    const cells = rowIndex === 0 ? header : officeRowCells(row[1] ?? "", namespace);
-    const rowLabel = cells[0]?.column === 0 ? cells[0].paragraphs.join(" ") : "";
+    const rowContents = row[1] ?? "";
+    if (rowIndex > 0) isHeaderRow = isHeaderRow && namespace === "w" && isWordHeaderRow(rowContents);
+    const cells = rowIndex === 0 ? firstCells : officeRowCells(rowContents, namespace);
+    const rowLabel = hasHeaderColumn && cells[0]?.column === 0 ? cells[0].paragraphs.join(" ") : "";
     let headerIndex = 0;
     return cells.flatMap((cell) => {
       if (cell.paragraphs.length === 0) return [];
@@ -128,7 +155,7 @@ function officeTableBlocks(
       const columnLabel = headingCell && headingCell.column <= cell.column && headingCell.endColumn >= cell.endColumn
         ? headingCell.paragraphs.join(" ")
         : "";
-      const context = rowIndex === 0 ? [] : [
+      const context = isHeaderRow ? [] : [
         columnLabel ? `column header: ${columnLabel}` : "",
         rowLabel && cell.column > 0 ? `row header: ${rowLabel}` : "",
       ].filter(Boolean);
@@ -217,8 +244,12 @@ async function parsePptx(buffer: Buffer): Promise<OfficeExtraction> {
     }
 
     let paragraphIndex = 0;
-    for (const shape of withoutTables.matchAll(/<p:sp\b[^>]*>([\s\S]*?)<\/p:sp>/g)) {
-      for (const text of paragraphsIn(shape[1] ?? "", "a")) {
+    const shapes = withoutTables.matchAll(/<p:(sp|cxnSp)(?=[\s>])[^>]*(?<!\/)>([\s\S]*?)<\/p:\1\s*>/g);
+    for (const [, tag, contents = ""] of shapes) {
+      const textBody = tag === "cxnSp"
+        ? /<p:txBody\b[^>]*>([\s\S]*?)<\/p:txBody>/.exec(contents)?.[1] ?? ""
+        : contents;
+      for (const text of paragraphsIn(textBody, "a")) {
         blocks.push(officeBlock(text, location, paragraphIndex, paragraphIndex === 0 ? "Title" : undefined));
         paragraphIndex += 1;
       }

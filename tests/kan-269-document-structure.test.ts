@@ -14,7 +14,7 @@ describe("KAN-269 document structure extraction", () => {
     const buffer = await officeZip({
       "ppt/presentation.xml": '<p:presentation><p:sldIdLst><p:sldId r:id="rId2"/><p:sldId r:id="rId1"/><p:sldId r:id="rId3"/></p:sldIdLst></p:presentation>',
       "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/><Relationship Id="rId3" Target="slides/slide3.xml"/></Relationships>',
-      "ppt/slides/slide1.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Joined</a:t></a:r><a:r><a:t> </a:t></a:r><a:r><a:t>run &amp; &#x41;</a:t></a:r><a:br/><a:r><a:t>next line</a:t></a:r></a:p></p:txBody></p:sp><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Region</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>Metric</a:t></a:r></a:p></a:txBody></a:tc></a:tr><a:tr><a:tc><a:txBody><a:p><a:r><a:t>North</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>34%</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></p:sld>',
+      "ppt/slides/slide1.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Joined</a:t></a:r><a:r><a:t> </a:t></a:r><a:r><a:t>run &amp; &#x41;</a:t></a:r><a:br/><a:r><a:t>next line</a:t></a:r></a:p></p:txBody></p:sp><a:tbl><a:tblPr firstRow="1" firstCol="true"/><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Region</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>Metric</a:t></a:r></a:p></a:txBody></a:tc></a:tr><a:tr><a:tc><a:txBody><a:p><a:r><a:t>North</a:t></a:r></a:p></a:txBody></a:tc><a:tc><a:txBody><a:p><a:r><a:t>34%</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></p:sld>',
       "ppt/slides/slide2.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Visible first</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
       "ppt/slides/slide3.xml": '<p:sld show="0"><p:sp><p:txBody><a:p><a:r><a:t>Do not ingest</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
       "ppt/notesSlides/notesSlide1.xml": '<p:notes><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Explicit note</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>2</a:t></a:r></a:p></p:txBody></p:sp></p:notes>',
@@ -42,7 +42,7 @@ describe("KAN-269 document structure extraction", () => {
 
   it("preserves Word heading, paragraph, and table cell context", async () => {
     const buffer = await officeZip({
-      "word/document.xml": '<w:document><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Evidence plan</w:t></w:r></w:p><w:p><w:r><w:t>Readable body paragraph</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Region</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Coverage</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>North</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>34%</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
+      "word/document.xml": '<w:document><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Evidence plan</w:t></w:r></w:p><w:p><w:r><w:t>Readable body paragraph</w:t></w:r></w:p><w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Region</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Coverage</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>North</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>34%</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
     });
 
     const document = await parseLocalDocument({ filename: "fictional-report.docx", buffer });
@@ -53,7 +53,7 @@ describe("KAN-269 document structure extraction", () => {
       ["Table 1, row 1, column 1", "table_cell", "Region"],
       ["Table 1, row 1, column 2", "table_cell", "Coverage"],
       ["Table 1, row 2, column 1 (column header: Region)", "table_cell", "North"],
-      ["Table 1, row 2, column 2 (column header: Coverage; row header: North)", "table_cell", "34%"],
+      ["Table 1, row 2, column 2 (column header: Coverage)", "table_cell", "34%"],
     ]);
     expect(document.blocks[0]!.heading).toBe("Evidence plan");
     await expect(extractRawUnits({ filename: "fictional-report.docx", buffer })).resolves.toContainEqual({
@@ -71,6 +71,42 @@ describe("KAN-269 document structure extraction", () => {
 
     expect(document.mime).toBe("text/markdown");
     expect(document.blocks.map((block) => block.text)).toEqual(["Résumé", "مرحبا 世界 &amp; &#65;"]);
+  });
+
+  it.each([false, true])("keeps table coordinates when header metadata is absent or disabled (explicit: %s)", async (explicit) => {
+    const slideCell = (text: string) => `<a:tc><a:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></a:txBody></a:tc>`;
+    const wordCell = (text: string) => `<w:tc><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`;
+    const slideProperties = explicit ? '<a:tblPr firstRow="false" firstCol="0"/>' : "";
+    const wordProperties = explicit ? '<w:trPr><w:tblHeader w:val="off"/></w:trPr>' : "";
+    const slide = `<p:sld><a:tbl>${slideProperties}<a:tr>${slideCell("North")}${slideCell("34%")}</a:tr><a:tr>${slideCell("South")}${slideCell("58%")}</a:tr></a:tbl></p:sld>`;
+    const word = `<w:document><w:body><w:tbl><w:tr>${wordProperties}${wordCell("North")}${wordCell("34%")}</w:tr><w:tr>${wordCell("South")}${wordCell("58%")}</w:tr></w:tbl></w:body></w:document>`;
+
+    const pptx = await parseLocalDocument({ filename: "measurements.pptx", buffer: await officeZip({ "ppt/slides/slide1.xml": slide }) });
+    const docx = await parseLocalDocument({ filename: "measurements.docx", buffer: await officeZip({ "word/document.xml": word }) });
+
+    const cells = [
+      ["row 1, column 1", "North"], ["row 1, column 2", "34%"],
+      ["row 2, column 1", "South"], ["row 2, column 2", "58%"],
+    ];
+    expect(pptx.blocks.map((block) => [block.location.ref, block.text])).toEqual(
+      cells.map(([location, value]) => [`Slide 1 table 1, ${location}`, value]),
+    );
+    expect(docx.blocks.map((block) => [block.location.ref, block.text])).toEqual(
+      cells.map(([location, value]) => [`Table 1, ${location}`, value]),
+    );
+  });
+
+  it("includes a PowerPoint connector label in slide shape order", async () => {
+    const paragraph = (text: string) => `<a:p><a:r><a:t>${text}</a:t></a:r></a:p>`;
+    const shape = (tag: string, text: string) => `<p:${tag}><p:txBody>${paragraph(text)}</p:txBody></p:${tag}>`;
+    const slide = `<p:sld><p:cSld><p:spTree>${shape("sp", "Before")}${shape("cxnSp", "Transfer")}${shape("sp", "After")}</p:spTree></p:cSld></p:sld>`;
+    const buffer = await officeZip({ "ppt/slides/slide1.xml": slide });
+
+    const document = await parseLocalDocument({ filename: "connector.pptx", buffer });
+
+    expect(document.blocks.map((block) => [block.location.ref, block.text])).toEqual([
+      ["Slide 1", "Before"], ["Slide 1", "Transfer"], ["Slide 1", "After"],
+    ]);
   });
 
   it("decodes UTF-16 text and preserves Word tabs and line breaks", async () => {
@@ -262,7 +298,7 @@ describe("KAN-269 document structure extraction", () => {
     const north = cell("North") + cell("East") + cell("34%");
     const south = cell("South") + cell("58%", '<w:gridSpan w:val="2"/>');
     const withoutRowLabel = '<w:trPr><w:gridBefore w:val="1"/></w:trPr>' + cell("West") + cell("12%");
-    const table = `<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid><w:tr>${header}</w:tr><w:tr>${north}</w:tr><w:tr>${south}</w:tr><w:tr>${withoutRowLabel}</w:tr></w:tbl>`;
+    const table = `<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid><w:tr><w:trPr><w:tblHeader w:val="on"/></w:trPr>${header}</w:tr><w:tr>${north}</w:tr><w:tr>${south}</w:tr><w:tr>${withoutRowLabel}</w:tr></w:tbl>`;
     const buffer = await officeZip({ "word/document.xml": `<w:document><w:body>${table}</w:body></w:document>` });
 
     const document = await parseLocalDocument({ filename: "merged-header.docx", buffer });
@@ -271,12 +307,29 @@ describe("KAN-269 document structure extraction", () => {
       ["Region", "Table 1, row 1, column 1"],
       ["Coverage", "Table 1, row 1, column 3"],
       ["North", "Table 1, row 2, column 1 (column header: Region)"],
-      ["East", "Table 1, row 2, column 2 (column header: Region; row header: North)"],
-      ["34%", "Table 1, row 2, column 3 (column header: Coverage; row header: North)"],
+      ["East", "Table 1, row 2, column 2 (column header: Region)"],
+      ["34%", "Table 1, row 2, column 3 (column header: Coverage)"],
       ["South", "Table 1, row 3, column 1 (column header: Region)"],
-      ["58%", "Table 1, row 3, column 2 (row header: South)"],
+      ["58%", "Table 1, row 3, column 2"],
       ["West", "Table 1, row 4, column 2 (column header: Region)"],
       ["12%", "Table 1, row 4, column 3 (column header: Coverage)"],
+    ]);
+  });
+
+  it("aligns PowerPoint column headers with the grid when a header spans two cells", async () => {
+    const cell = (text: string, attributes = "") =>
+      `<a:tc${attributes}><a:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></a:txBody></a:tc>`;
+    const header = cell("Region", ' gridSpan="2"') + '<a:tc hMerge="1"/>' + cell("Coverage");
+    const row = cell("North") + cell("East") + cell("34%");
+    const slide = `<p:sld><a:tbl><a:tblPr firstRow="true"/><a:tr>${header}</a:tr><a:tr>${row}</a:tr></a:tbl></p:sld>`;
+    const buffer = await officeZip({ "ppt/slides/slide1.xml": slide });
+
+    const document = await parseLocalDocument({ filename: "merged-header.pptx", buffer });
+
+    expect(document.blocks.slice(-3).map((block) => [block.text, block.location.ref])).toEqual([
+      ["North", "Slide 1 table 1, row 2, column 1 (column header: Region)"],
+      ["East", "Slide 1 table 1, row 2, column 2 (column header: Region)"],
+      ["34%", "Slide 1 table 1, row 2, column 3 (column header: Coverage)"],
     ]);
   });
 
