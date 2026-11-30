@@ -22,6 +22,7 @@ import * as kernel from "@/modules/kernel/schema";
 import { listAuditEvents } from "@/modules/kernel/audit";
 import { listPlacements } from "@/modules/stages/s8-prioritization/module";
 import { entityHistory } from "@/lib/iegp/entity-history";
+import { RunRecorder, closeRun, openRun } from "@/modules/kernel/observability";
 
 const owner = `kan129-${Date.now()}@example.com`;
 let workspace: Workspace;
@@ -165,8 +166,21 @@ describe("audited manual priority decisions", () => {
 
   it("keeps an explicit null suggestion when a reviewer saves a manual band", async () => {
     const id = await scoped(() => createReviewedGap({ statement: "No evidence distinguishes the treatment settings." }));
+    const run = new RunRecorder({
+      workspace_id: workspace.id,
+      stage: "S8",
+      module_id: "s8.test",
+      module_version: "test",
+      actor: { name: "Priority Reviewer", function: "medical_affairs" },
+      input: { gap_ids: [id] },
+    });
+    await scoped(async () => {
+      await openRun(run);
+      await closeRun({ recorder: run, status: "ok", output: { placements: [] } });
+    });
     await scoped(() => db().insert(kernel.priorityPlacements).values({
       gap_id: id,
+      run_id: run.id,
       axis_scores: {},
       suggested_band: null,
       suggested_rationale: "Insufficient evidence to recommend a band",
@@ -190,6 +204,23 @@ describe("audited manual priority decisions", () => {
       band: "medium",
       suggested_band: null,
     });
+
+    const saved = (await scoped(listPlacements)).find((row) => row.gap_id === id)!;
+    const confirmed = await post({
+      action: "validate_band",
+      gap_id: id,
+      band: "medium",
+      reason: "Committee confirmed the provisional planning band",
+      expected_version: saved.version,
+    });
+
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.body.placement).toMatchObject({ band: "medium", suggested_band: null, validated: true });
+    const examples = await sharedDb().execute(sql`
+      select kind from public.decision_examples
+      where workspace_id = ${workspace.id} and subject_id = ${id}
+    `);
+    expect(examples).toEqual([]);
   });
 
   it("rejects missing/short reasons and missing versions for every priority entry point", async () => {
