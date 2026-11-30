@@ -1,3 +1,4 @@
+import { commitStageMutation } from "@/modules/kernel/stage-publication";
 import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
 import { createHash } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
@@ -442,7 +443,8 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
 
     if (!ctx.replay?.evaluation && !input.dry_run) {
       await ensurePlacementSchema();
-      await db().transaction(async (tx) => {
+      await commitStageMutation(ctx, async (markWritten) => {
+        const tx = db();
         // Protect inventory membership and status throughout the short placement write.
         await tx.execute(sql`LOCK TABLE gaps IN EXCLUSIVE MODE`);
         await lockObjectiveContext();
@@ -521,6 +523,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
             .insert(placementsTable)
             .values(values)
             .onConflictDoUpdate({ target: placementsTable.gap_id, set: values });
+          markWritten();
         }
       });
     }
