@@ -152,7 +152,7 @@ describe("S4 on the model path", () => {
     const { output } = await kgMappingModule.run(input(), ctx);
 
     expect(output.mode).toBe("llm");
-    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(3);
+    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(2);
     expect(calls.filter((call) => call.purpose === "mapping-table-judge")).toHaveLength(1);
     const proposer = calls.filter((call) => call.purpose === "mapping-table-proposer");
     expect(proposer).toHaveLength(2);
@@ -227,8 +227,8 @@ describe("S4 on the model path", () => {
 
     const { output } = await kgMappingModule.run(input(), ctx);
 
-    // One critic call per exchange: nothing was re-asked.
-    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(3);
+    // A clean keep ends the dialogue without re-asking.
+    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(1);
     expect(output.rows).toHaveLength(2);
   });
 
@@ -259,7 +259,7 @@ describe("S4 on the model path", () => {
     await kgMappingModule.run(input(), ctx);
 
     const critics = calls.filter((call) => call.purpose === "mapping-table-critic");
-    expect(critics.length).toBeGreaterThan(3);
+    expect(critics).toHaveLength(2);
     expect(critics[1]!.body.note).toMatch(/note for every revise or drop/);
   });
 
