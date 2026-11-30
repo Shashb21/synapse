@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import {
   exchangesOf,
-  expectThreeExchanges,
+  expectAgenticExchanges,
   modulesState,
   runRecord,
   runStage,
@@ -27,25 +27,19 @@ test.describe("Observability and the run trace", () => {
     expect(run.steps.some((step) => step.name === "learning:worked-examples")).toBe(true);
   });
 
-  test("shows all three rounds of the debate on the run page", async ({ page, request }) => {
+  test("shows the recorded debate on the run page", async ({ page, request }) => {
     const extract = await runStage(request, "S2", { dry_run: true });
-    const { rounds } = await expectThreeExchanges(request, extract.run_id);
+    const { run, rounds } = await expectAgenticExchanges(request, extract.run_id);
 
     await page.goto(`/admin/runs/${extract.run_id}`);
     await expect(page.getByRole("heading", { name: /proposer ↔ critic exchanges/i })).toBeVisible();
     for (const round of rounds) {
       await expect(page.getByRole("cell", { name: `Round ${round.round}`, exact: true })).toBeVisible();
     }
-    await expect(page.getByText(/three exchanges before the judge sees anything/i)).toBeVisible();
-    for (const step of [
-      "round1:proposer",
-      "round1:critic",
-      "round1:proposer-revise",
-      "round2:critic",
-      "round3:critic",
-      "judge",
-    ]) {
-      await expect(page.getByRole("heading", { name: step, exact: true })).toBeVisible();
+    await expect(page.getByText(/up to three exchanges/i)).toBeVisible();
+    const dialogue = run.steps.filter((step) => step.name.startsWith("round") || step.name === "judge");
+    for (const { name } of dialogue) {
+      await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
     }
   });
 

@@ -10,6 +10,7 @@ import { db, ensurePlatformSchema } from "@/modules/kernel/db";
 import { newId, nowIso } from "@/modules/kernel/ids";
 import { registerModule } from "@/modules/kernel/registry";
 import { PROPOSER_CRITIC_EXCHANGES, runAgenticCycle, type Critique } from "@/modules/kernel/agentic";
+import { evidenceHash } from "@/modules/kernel/decision-replay";
 import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
 import { IncompleteAnswerError } from "@/modules/kernel/stage-errors";
 import { modelRows } from "@/modules/kernel/model-rows";
@@ -120,6 +121,9 @@ type Row = Omit<MappingTableRow, "verdict" | "verdict_note">;
 type Review = z.infer<typeof reviewSchema>;
 type JudgeVerdict = { verdict: "accept" | "reject"; confidence: number; reason: string };
 
+/** Critic metadata explains a candidate; it is not part of the candidate revision. */
+const reviewEvidenceKey = (row: Row): string => evidenceHash({ ...row, review: null });
+
 const DIMENSION_KEYS = COVERAGE_DIMENSIONS.join(", ");
 const MAX_PAIRS_PER_PROMPT = 24;
 const REMEDY = "run S4 again or switch the S4 route in /admin/control.";
@@ -166,7 +170,7 @@ Return JSON only: {"reviews":[{"gap_id":"","verdict":"keep|revise|drop","confide
 
 const MAPPING_JUDGE_SYSTEM = `You are the final judge of a gap ↔ tactic mapping table for a pharma Integrated Evidence Generation Plan. Accepted rows are written into the workspace as tactic assignments that a human then reviews.
 
-For each row, decide "accept" when its mappings, coverage values, citations and status are defensible from the supplied records, gap and tactic text, or "reject" when they are not. When partial_row is true, review only the supplied fragment; other parts of this gap row are judged separately. Review-only mappings reassess stale coverage; they do not amend the record or determine mapping_status. You see the critic's last review; a row marked revised_after_review changed after that review, so judge the row as it stands. confidence is 0-100 in your verdict. reason is one or two sentences.
+For each row, decide "accept" when its mappings, coverage values, citations and status are defensible from the supplied records, gap and tactic text, or "reject" when they are not. When partial_row is true, review only the supplied fragment; other parts of this gap row are judged separately. Review-only mappings reassess stale coverage; they do not amend the record or determine mapping_status. You see the critic's matched final review. confidence is 0-100 in your verdict. reason is one or two sentences.
 When combined_coverage is true, the row contains all retained ordinary mappings. Judge their combined coverage and status from the evidence supplied. Fragment reviews handle other findings.
 For a complete row: ${ADDRESSED_STATUS_RULE}
 
@@ -791,7 +795,7 @@ async function llmReviews(
 
 async function llmVerdicts(
   shared: Shared,
-  args: ReviewRequest & { revised: Set<string> },
+  args: ReviewRequest,
 ): Promise<Map<string, JudgeVerdict>> {
   const payload = (await shared.ctx.complete({
     role: "internal_judge",
@@ -806,7 +810,6 @@ async function llmVerdicts(
         ...promptRow(row),
         rejected_because: args.retry ? shared.rejections.get(row.gap_id) : undefined,
         last_review: row.review ? { verdict: row.review.verdict, note: row.review.note, mappings: row.review.mappings } : undefined,
-        revised_after_review: args.revised.has(row.gap_id),
       })),
       tactics: promptTactics(args.tactics),
       supporting_records: suppliedJudgementRecords(shared.state, args.rows.map(row => row.gap_id)),
@@ -863,7 +866,10 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
     const tacticBatch = new Map(orderedTactics.map((tactic, index) => [tactic.id, Math.floor(index / MAX_PAIRS_PER_PROMPT)]));
     const shared: Shared = { ctx, state, input, gapById, tactics: orderedTactics, tacticBatch, fragmentAssessments: new Map(), hints: "", blocked: blockedPairs(state), stale, rejections: new Map() };
     const reviewByGap = new Map<string, Review>();
-    const judgeVerdicts = new Map<string, JudgeVerdict>();
+    // A gap keeps its identity across revisions, but a critic review applies only
+    // to the exact row shown to that critic. The judge must not carry evidence
+    // forward to a changed replay row when no final critic response exists.
+    const reviewByCandidate = new Map<string, Review>();
 
     const outcome = await runAgenticCycle<Row>(ctx, "S4", {
       subjectOf,
@@ -878,9 +884,9 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
           }
           // The critic is a model: its drops are conceded and its revisions answered.
           const dropped = new Set(critiques.filter((c) => c.verdict === "drop").map((c) => c.subject));
-          const kept = previous
-            .filter((row) => !dropped.has(row.gap_id))
-            .map((row) => ({ ...row, review: reviewByGap.get(row.gap_id) ?? row.review }));
+          // Critic reviews are evidence about a row, not part of the proposal.
+          // Keeping them out of candidates preserves the kernel's revision hash.
+          const kept = previous.filter((row) => !dropped.has(row.gap_id));
           const objections = new Map(
             critiques
               .filter((c) => c.verdict === "revise" && kept.some((row) => row.gap_id === c.subject))
@@ -892,42 +898,8 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
             const revisions = await completeProposals(shared, [...objections.keys()], byId, objections);
             next = kept.map((row) => {
               const revised = revisions.get(row.gap_id);
-              return revised ? { ...revised, review: row.review } : row;
+              return revised ?? row;
             });
-          }
-          // The kernel's judge step is synchronous, so the model judge rules on the
-          // final rows here, right after the last revision, and the judge reads it.
-          if (round === PROPOSER_CRITIC_EXCHANGES + 1 && next.length > 0) {
-            const revised = new Set(objections.keys());
-            const verdicts = await completeReviews(shared, next, "judge verdict",
-              request => llmVerdicts(shared, { ...request, revised }),
-              parts => parts.find(part => part.verdict === "reject") ?? parts[0]!);
-            for (const row of [...next].sort((a, b) => compareIds(a.gap_id, b.gap_id))) {
-              if (verdicts.get(row.gap_id)?.verdict === "reject") continue;
-              const coverage = combinedCoverageFor(shared, row);
-              if (!coverage) continue;
-              const coverageRow = {
-                ...row,
-                mappings: coverage.mappings,
-                review: row.review && {
-                  ...row.review,
-                  mappings: row.review.mappings.filter(mapping => row.tactic_ids.includes(mapping.tactic_id)),
-                },
-              };
-              const combined = await completeAll({
-                ids: [row.gap_id],
-                what: "combined mapping judge verdict",
-                describe: describeGap,
-                problems: shared.rejections,
-                remedy: REMEDY,
-                ask: (_, attempt) => llmVerdicts(shared, {
-                  rows: [coverageRow], tactics: coverage.tactics, partial: false, retry: attempt > 1, revised, combinedCoverage: true,
-                }),
-              });
-              verdicts.set(row.gap_id, combined.get(row.gap_id)!);
-            }
-            for (const [id, verdict] of verdicts) judgeVerdicts.set(id, verdict);
-            ctx.run.note("judge:model", [...verdicts].map(([gap_id, verdict]) => ({ gap_id, ...verdict })));
           }
           return next;
         },
@@ -941,11 +913,27 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
             score: 50,
           }));
         }
-        const reviews = await completeReviews(shared, rows, "review",
-          request => llmReviews(shared, { ...request, round }), combineReviews);
+        // The kernel invokes a critic for every surviving candidate each round.
+        // Reuse evidence for byte-for-byte unchanged rows, and only ask the
+        // model to review new revisions. The kernel still receives a critique
+        // for every row and therefore retains its generic dialogue contract.
+        const reviews = new Map<string, Review>();
+        const pending = rows.filter((row) => {
+          const cached = reviewByCandidate.get(reviewEvidenceKey(row));
+          if (!cached) return true;
+          reviews.set(row.gap_id, cached);
+          reviewByGap.set(row.gap_id, cached);
+          return false;
+        });
+        if (pending.length > 0) {
+          const received = await completeReviews(shared, pending, "review",
+            request => llmReviews(shared, { ...request, round }), combineReviews);
+          for (const [gapId, review] of received) reviews.set(gapId, review);
+        }
         return rows.map((row) => {
           const review = reviews.get(row.gap_id)!;
           reviewByGap.set(row.gap_id, review);
+          reviewByCandidate.set(reviewEvidenceKey(row), review);
           return {
             subject: subjectOf(row),
             verdict: review.verdict,
@@ -957,19 +945,45 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
           };
         });
       },
-      /** Carries the model judge's verdict; no rule decides acceptance. */
-      judge: ({ candidates }) =>
-        candidates.map((row) => {
-          if (isTestStub()) {
-            return {
-              candidate: row,
-              subject: subjectOf(row),
-              verdict: "accept" as const,
-              score: 50,
-              note: "Test stub: no model judge was called.",
-            };
-          }
-          const verdict = judgeVerdicts.get(row.gap_id);
+      /** The model judge receives final candidates and their exact final critic evidence. */
+      judge: async ({ candidates, critiques }) => {
+        if (candidates.length === 0) return [];
+        if (isTestStub()) return candidates.map((row) => ({
+          candidate: row,
+          subject: subjectOf(row),
+          verdict: "accept" as const,
+          score: 50,
+          note: "Test stub: no model judge was called.",
+        }));
+        // Attach only the observation made for the exact final row before
+        // serializing the judge payload. Gap identity alone is insufficient:
+        // a later revision can retain its gap ID while changing its evidence.
+        const judgedRows = candidates.map((row) => ({
+          ...row,
+          review: reviewByCandidate.get(reviewEvidenceKey(row)) ?? null,
+        }));
+        const verdicts = await completeReviews(shared, judgedRows, "judge verdict",
+          request => llmVerdicts(shared, request),
+          parts => parts.find(part => part.verdict === "reject") ?? parts[0]!);
+        for (const row of [...judgedRows].sort((a, b) => compareIds(a.gap_id, b.gap_id))) {
+          if (verdicts.get(row.gap_id)?.verdict === "reject") continue;
+          const coverage = combinedCoverageFor(shared, row);
+          if (!coverage) continue;
+          const coverageRow = {
+            ...row,
+            mappings: coverage.mappings,
+            review: row.review && { ...row.review, mappings: row.review.mappings.filter(mapping => row.tactic_ids.includes(mapping.tactic_id)) },
+          };
+          const combined = await completeAll({
+            ids: [row.gap_id], what: "combined mapping judge verdict", describe: describeGap,
+            problems: shared.rejections, remedy: REMEDY,
+            ask: (_, attempt) => llmVerdicts(shared, { rows: [coverageRow], tactics: coverage.tactics, partial: false, retry: attempt > 1, combinedCoverage: true }),
+          });
+          verdicts.set(row.gap_id, combined.get(row.gap_id)!);
+        }
+        ctx.run.note("judge:model", [...verdicts].map(([gap_id, verdict]) => ({ gap_id, ...verdict })));
+        return judgedRows.map((row) => {
+          const verdict = verdicts.get(row.gap_id);
           if (!verdict) throw new Error(`The model judge gave no verdict for ${describeGap(row.gap_id)}.`);
           return {
             candidate: row,
@@ -978,7 +992,8 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
             score: verdict.confidence,
             note: verdict.reason,
           };
-        }),
+        });
+      },
     }, { kinds: ["s4_mapping"], subject_ids: gaps.map(item => item.id), text: gaps.map((gap) => `${gap.name} ${gap.statement}`).join(" ") });
 
     if (ctx.execution_policy === "single_pass") return {

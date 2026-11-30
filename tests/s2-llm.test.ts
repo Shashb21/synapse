@@ -215,10 +215,13 @@ describe("S2 on the model path", () => {
     expect(asked.id).toBe(L2());
     expect(asked.problems.join(" ")).toMatch(/domain "real_world_stuff"/);
     expect(asked.problems.join(" ")).toMatch(/source_quote is missing/);
-    expect(calls.filter((call) => call.purpose === "gap-critic")).toHaveLength(3);
+    const critics = calls.filter((call) => call.purpose === "gap-critic");
+    expect(critics.length).toBeGreaterThanOrEqual(1);
+    expect(critics.length).toBeLessThanOrEqual(3);
 
     const judge = calls.filter((call) => call.purpose === "gap-judge");
     expect(judge).toHaveLength(1);
+    expect(calls.indexOf(judge[0]!)).toBeGreaterThan(calls.indexOf(critics.at(-1)!));
     expect(judge[0]!.body!.plan_gaps).toContainEqual(expect.objectContaining({ id: planGapId }));
 
     expect(output.mode).toBe("llm");
@@ -517,6 +520,33 @@ describe("S2 on the model path", () => {
       return {};
     });
     await expect(gapExtractModule.run(input(), ctx)).rejects.toThrow(/did not return a complete review/);
+  });
+
+  it("retries a duplicated critic review without re-asking an accepted sibling", async () => {
+    let first = true;
+    const { ctx, calls } = context((call) => {
+      if (call.purpose.startsWith("gap-proposer:")) return { gaps: [gapA, gapB] };
+      if (call.purpose === "gap-critic") {
+        const answer = keepAll(call);
+        if (first) {
+          first = false;
+          answer.critiques.push(answer.critiques[1]!);
+        }
+        return answer;
+      }
+      return { decisions: subjectsOf(call, "candidates").map((subject) => ({
+        subject, verdict: "accept", confidence: 90, reason: "Supported by the supplied quote", match: "new",
+      })) };
+    });
+
+    await gapExtractModule.run(input(), ctx);
+
+    const reviews = calls.filter((call) => call.purpose === "gap-critic");
+    const firstCandidate = (reviews[0]!.body!.candidates as { review_criteria?: string; source_quote: string; source_block?: { text: string } }[])[0]!;
+    expect(firstCandidate.review_criteria).toMatch(/atomic, decision-relevant evidence gaps/i);
+    expect(firstCandidate.source_block?.text).toContain(firstCandidate.source_quote);
+    expect(subjectsOf(reviews[1]!, "candidates")).toEqual([L2()]);
+    expect((reviews[1]!.body!.candidates as { problem?: string }[])[0]!.problem).toMatch(/duplicate/i);
   });
 
   it("sends objections to the proposer and keeps a sibling duplicate as a repeat of the one it matches (KAN-74)", async () => {

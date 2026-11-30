@@ -10,6 +10,7 @@ import { COVERAGE_DIMENSIONS } from "@/lib/iegp/enums";
 import { buildMappingTableView } from "@/lib/iegp/mapping-table";
 import { createGap, loadState, recordMissedTactic, resetDemoSetup } from "@/lib/iegp/store";
 import { kgMappingModule } from "@/modules/stages/s4-kg-mapping/module";
+import { VELMARA_DEMO_FIXTURE } from "@/lib/demo/replay-provider";
 
 /**
  * The model path of S4, with a scripted model in place of a provider: the
@@ -151,7 +152,7 @@ describe("S4 on the model path", () => {
     const { output } = await kgMappingModule.run(input(), ctx);
 
     expect(output.mode).toBe("llm");
-    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(3);
+    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(2);
     expect(calls.filter((call) => call.purpose === "mapping-table-judge")).toHaveLength(1);
     const proposer = calls.filter((call) => call.purpose === "mapping-table-proposer");
     expect(proposer).toHaveLength(2);
@@ -173,8 +174,8 @@ describe("S4 on the model path", () => {
     expect(output.accepted.map((row) => row.gap_id)).toEqual([a]);
     // The judge sees that the row changed after the critic's last review.
     const judged = calls.find((call) => call.purpose === "mapping-table-judge")!;
-    const judgedA = (judged.body.rows as { gap: { id: string }; revised_after_review: boolean }[]).find((row) => row.gap.id === a)!;
-    expect(judgedA.revised_after_review).toBe(false);
+    const judgedA = (judged.body.rows as { gap: { id: string }; revised_after_review?: boolean }[]).find((row) => row.gap.id === a)!;
+    expect(judgedA.revised_after_review).toBeUndefined();
   });
 
   it("re-asks for a row with an invalid status instead of deriving one", async () => {
@@ -226,8 +227,8 @@ describe("S4 on the model path", () => {
 
     const { output } = await kgMappingModule.run(input(), ctx);
 
-    // One critic call per exchange: nothing was re-asked.
-    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(3);
+    // A clean keep ends the dialogue without re-asking.
+    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(1);
     expect(output.rows).toHaveLength(2);
   });
 
@@ -258,7 +259,7 @@ describe("S4 on the model path", () => {
     await kgMappingModule.run(input(), ctx);
 
     const critics = calls.filter((call) => call.purpose === "mapping-table-critic");
-    expect(critics.length).toBeGreaterThan(3);
+    expect(critics).toHaveLength(2);
     expect(critics[1]!.body.note).toMatch(/note for every revise or drop/);
   });
 
@@ -765,26 +766,75 @@ describe("S4 on the model path", () => {
     expect(rowIdsOf(calls.find((call) => call.purpose === "mapping-table-judge")!)).toEqual([a]);
   });
 
-  it("tells the model judge when a row changed after the critic's last review", async () => {
+  it("does not claim a final row changed after its matched critic review", async () => {
     const [a, b] = gapIds as [string, string];
     const [t1] = tacticIds as [string, string];
     let critiques = 0;
     const { ctx, calls } = context((call) => {
       if (call.purpose === "mapping-table-critic") {
         critiques += 1;
-        return reviewsFor(call, (id) => (critiques === 3 && id === b ? "revise" : "keep"));
+        return reviewsFor(call, (id) => (critiques === 1 && id === b ? "revise" : "keep"));
       }
       if (call.purpose === "mapping-table-judge") return verdictsFor(call);
-      return { rows: gapIdsOf(call).map((id) => (critiques === 3 ? mapped(id, t1) : unmapped(id))) };
+      return { rows: gapIdsOf(call).map((id) => (critiques > 0 && id === b ? mapped(id, t1) : unmapped(id))) };
     });
     const { output } = await kgMappingModule.run(input(), ctx);
     const judged = calls.find((call) => call.purpose === "mapping-table-judge")!;
-    const flags = new Map(
-      (judged.body.rows as { gap: { id: string }; revised_after_review: boolean }[]).map((row) => [row.gap.id, row.revised_after_review]),
-    );
-    expect(flags.get(a)).toBe(false);
-    expect(flags.get(b)).toBe(true);
+    expect((judged.body.rows as { revised_after_review?: boolean }[])
+      .every((row) => row.revised_after_review === undefined)).toBe(true);
     expect(output.rows.find((row) => row.gap_id === b)).toMatchObject({ tactic_ids: [t1], mapping_status: "partially_addressed" });
+  });
+
+  it("reuses an unchanged row's critic evidence while revising its sibling", async () => {
+    const [a, b] = gapIds as [string, string];
+    const [t1] = tacticIds as [string, string];
+    let criticRounds = 0;
+    const { ctx, calls } = context((call) => {
+      if (call.purpose === "mapping-table-critic") {
+        criticRounds += 1;
+        return reviewsFor(call, (id) => (criticRounds === 1 && id === b ? "revise" : "keep"));
+      }
+      if (call.purpose === "mapping-table-judge") return verdictsFor(call);
+      return { rows: gapIdsOf(call).map((id) => (id === b && criticRounds ? mapped(id, t1, "partial", "revised B") : unmapped(id))) };
+    });
+
+    await kgMappingModule.run(input(), ctx);
+
+    const critics = calls.filter((call) => call.purpose === "mapping-table-critic");
+    expect(critics).toHaveLength(2);
+    expect(rowIdsOf(critics[1]!)).toEqual([b]);
+    const judged = calls.find((call) => call.purpose === "mapping-table-judge")!;
+    const judgedA = (judged.body.rows as { gap: { id: string }; last_review?: unknown }[]).find((row) => row.gap.id === a)!;
+    expect(judgedA.last_review).toMatchObject({ verdict: "keep" });
+  });
+
+  it("omits stale critic evidence when replay's third revision changes a row", async () => {
+    const [a, b] = gapIds as [string, string];
+    const [t1] = tacticIds as [string, string];
+    let criticRounds = 0;
+    let revision = 0;
+    const { ctx, calls } = context((call) => {
+      if (call.purpose === "mapping-table-critic") {
+        criticRounds += 1;
+        return reviewsFor(call, (id) => (id === a ? "revise" : "keep"));
+      }
+      if (call.purpose === "mapping-table-judge") return verdictsFor(call);
+      revision += 1;
+      return {
+        rows: gapIdsOf(call).map((id) => (
+          id === a ? mapped(id, t1, "partial", `revision ${revision}`) : unmapped(id)
+        )),
+      };
+    });
+    ctx.route.demo = { workspace_id: ctx.workspace_id, fixture: VELMARA_DEMO_FIXTURE, mode: "replay" };
+
+    await kgMappingModule.run(input(), ctx);
+
+    expect(calls.filter((call) => call.purpose === "mapping-table-critic")).toHaveLength(3);
+    const judged = calls.find((call) => call.purpose === "mapping-table-judge")!;
+    const finalA = (judged.body.rows as { gap: { id: string }; last_review?: unknown }[])
+      .find((row) => row.gap.id === a)!;
+    expect(finalA.last_review).toBeUndefined();
   });
 
   it("shows a gap S4 has not mapped as not mapped yet, with no invented status or confidence", async () => {

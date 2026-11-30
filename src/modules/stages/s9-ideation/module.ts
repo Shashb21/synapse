@@ -513,6 +513,7 @@ async function askProposer(
   return inBatches(args.gaps, PROPOSER_GAPS_PER_CALL, async (gaps) => ({
     gaps,
     response: await ctx.complete({
+      role: args.round === 1 ? "proposer" : "reviser",
       system: `${IDEATION_SYSTEM}
 ${SUPPORT_CONTRACT}
 ${EXPANSION_CONTRACT}
@@ -607,8 +608,6 @@ export const ideationModule: SynapseModule<IdeationInput, IdeationOutput> = {
     const gapSlots = (gapId: string) => proposal_slots?.[gapId] ??
       Array.from({ length: input.per_gap + 1 }, (_, index) => `${gapId}:proposal:${index + 1}`);
     const lastReview = new Map<string, Review>();
-    /** The model judge's decisions on the final candidates, set after the last exchange. */
-    let judgement: Map<string, Decision> | null = null;
     const gapOutcomes = new Map<string, IdeationGapOutcome>();
 
     /** Generate candidates by gap, retaining valid slots across repairs. */
@@ -811,8 +810,9 @@ export const ideationModule: SynapseModule<IdeationInput, IdeationOutput> = {
     };
 
     /** Judge individual candidates and gap outcomes without replacing completed decisions. */
-    const judgeWithModel = async (candidates: Proposal[]): Promise<Map<string, Decision>> => {
+    const judgeWithModel = async (candidates: Proposal[], critiques: Critique[]): Promise<Map<string, Decision>> => {
       const decisions = new Map<string, Decision>();
+      const finalCritiqueById = new Map(critiques.map((critique) => [critique.subject, critique]));
       const gapIds = [...new Set(candidates.map(proposal => proposal.gap_id))];
       const outcomeKey = (gapId: string) => `outcome:${gapId}`;
       const byId = new Map(candidates.map(proposal => [proposal.id, proposal]));
@@ -838,6 +838,7 @@ export const ideationModule: SynapseModule<IdeationInput, IdeationOutput> = {
               return proposal.gap_id === gapId && decision ? [{ ...promptTactic(proposal), decision }] : [];
             });
             const payload = await ctx.complete({
+              role: "internal_judge",
               system: `${JUDGE_SYSTEM}
 ${SUPPORT_CONTRACT}
 ${RECOMMENDATION_CONTRACT}`,
@@ -854,9 +855,18 @@ ${RECOMMENDATION_CONTRACT}`,
                   problem: [problems.get(outcomeKey(gapId)), ...requested(gapId).map(proposal => problems.get(proposal.id))].filter(Boolean).join(" ") || undefined,
                   candidates: requested(gapId).map(proposal => {
                     const review = lastReview.get(proposal.id);
+                    const critique = finalCritiqueById.get(proposal.id);
                     return {
                       ...promptTactic(proposal),
-                      critic: review ? { verdict: review.verdict, confidence: review.confidence, note: review.note } : undefined,
+                      // The kernel binds this evidence to the exact final
+                      // candidate revision. Stage-local references remain with
+                      // the review because Critique stays portable across stages.
+                      critic: critique ? {
+                        verdict: critique.verdict,
+                        confidence: critique.score,
+                        note: critique.note,
+                        references: review?.references ?? [],
+                      } : undefined,
                     };
                   }),
                 })),
@@ -928,10 +938,6 @@ ${RECOMMENDATION_CONTRACT}`,
         llm: async ({ hints, round, critiques, previous }) => {
           reviewerHints = hints;
           const next = round === 1 ? await propose(hints) : await revise(hints, round, previous, critiques);
-          // After the last exchange the final set is fixed, so the model judge rules on it here.
-          if (round === PROPOSER_CRITIC_EXCHANGES + 1) {
-            judgement = await ctx.run.step("judge:model", () => judgeWithModel(next), `${next.length} candidate(s) to judge`);
-          }
           return next;
         },
       },
@@ -956,6 +962,7 @@ ${RECOMMENDATION_CONTRACT}`,
             const map = new Map<string, Review>();
             await inBatches(missingAll, CRITIC_TACTICS_PER_CALL, async (missing) => {
               const payload = await ctx.complete({
+                role: "critic",
                 system: `${CRITIC_SYSTEM}
 ${SUPPORT_CONTRACT}
 ${EXPANSION_CONTRACT}
@@ -1007,11 +1014,8 @@ ${RECOMMENDATION_CONTRACT}`,
           };
         });
       },
-      /**
-       * The model judge already ruled after the last exchange; this carries its
-       * decisions into the kernel's shape, in its rank order per gap.
-       */
-      judge: ({ candidates, critiques }) => {
+      /** The kernel invokes the model judge after final candidate-matched critique evidence exists. */
+      judge: async ({ candidates, critiques }) => {
         const noteOf = (id: string) => critiques.find((critique) => critique.subject === id)?.note ?? "";
         if (isTestStub()) {
           const kept = new Map<string, number>();
@@ -1029,8 +1033,7 @@ ${RECOMMENDATION_CONTRACT}`,
             };
           });
         }
-        const decisions = judgement;
-        if (!decisions) throw new Error(`The S9 model judge did not run; ${REMEDY}`);
+        const decisions = await ctx.run.step("judge:model", () => judgeWithModel(candidates, critiques), `${candidates.length} candidate(s) to judge`);
         const order = (proposal: Proposal) => decisions.get(proposal.id)?.rank ?? Number.POSITIVE_INFINITY;
         const gapOrder = new Map(gaps.map((gap, index) => [gap.id, index]));
         return [...candidates]

@@ -3,7 +3,7 @@ import { SOURCE_FILES_DDL } from "@/modules/stages/s0-upload/schema";
 import { PARSED_DOCUMENTS_DDL } from "@/modules/stages/s1-parse/schema";
 import { stageWrite } from "@/modules/kernel/stage-publication";
 import { quotedRepair, repairText, repairUserMessage, type RepairMessage } from "@/modules/kernel/repair-guidance";
-import { extractionSections, promptBlockId, quotedBlock, reconcileSections, proposeSections, reviseSection, sourceBlockId, usesExtractionHandles, type ExtractionSection } from "../extraction-sections";
+import { extractionCriticEvidence, extractionSections, promptBlockId, quotedBlock, reconcileSections, proposeSections, reviseSection, sourceBlockId, usesExtractionHandles, type ExtractionSection } from "../extraction-sections";
 import { sourcesForStage, goldMetaForSource } from "@/modules/eval-gold/velmara-curated";
 import { desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
@@ -16,6 +16,7 @@ import {
   type Critique,
   type JudgedCandidate,
 } from "@/modules/kernel/agentic";
+import { modelRows } from "@/modules/kernel/model-rows";
 import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
 import { NoRouteError } from "@/modules/llm/provider";
 import type { ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
@@ -423,17 +424,23 @@ async function proposeFromSection(
 
 type Review = { verdict: Critique["verdict"]; confidence: number; note: string; issues?: string[] };
 
+/** Bound individual source evidence so a critic can verify a quote without receiving a whole document. */
+const CRITIC_SOURCE_BLOCK_LIMIT = 1_600;
+const GAP_CRITIC_CRITERIA = "Keep only atomic, decision-relevant evidence gaps that the cited source block supports in the stated domain.";
+
 async function reviewWithModel(
   ctx: ModuleContext,
   args: {
     candidates: GapCandidate[];
     documents: Map<string, ParsedDocumentRecord>;
+    sectionFor: (candidate: GapCandidate) => ExtractionSection | undefined;
     planGaps: PlanGap[];
     hints: string;
     round: number;
   },
 ): Promise<Map<string, Review>> {
   const byId = new Map(args.candidates.map((candidate) => [candidate.id, candidate]));
+  const problems = new Map<string, string>();
   return completeAll<Review>({
     ids: args.candidates.map((candidate) => candidate.id),
     what: "review",
@@ -456,10 +463,17 @@ async function reviewWithModel(
             return {
               subject: id,
               source_document: document ? titleOf(document) : candidate.source_id,
+              problem: problems.get(id),
               name: candidate.name,
               statement: candidate.statement,
               domain: candidate.domain,
               source_quote: candidate.source_quote,
+              // Demo recordings must retain the same prompt contract when they
+              // are captured and replayed. Exclude live-only review context for
+              // every demo execution mode, not only playback.
+              review_criteria: ctx.route.demo ? undefined : GAP_CRITIC_CRITERIA,
+              source_block: ctx.route.demo ? undefined
+                : extractionCriticEvidence(document, args.sectionFor(candidate), candidate, CRITIC_SOURCE_BLOCK_LIMIT),
             };
           }),
         }),
@@ -468,9 +482,14 @@ async function reviewWithModel(
         critiques?: { subject?: unknown; verdict?: unknown; confidence?: unknown; note?: unknown; issues?: unknown }[];
       } | null;
       const map = new Map<string, Review>();
-      for (const row of payload?.critiques ?? []) {
-        const subject = text(row.subject);
-        if (!missing.includes(subject)) continue;
+      for (const [subject, row] of modelRows({
+        payload,
+        field: "critiques",
+        idField: "subject",
+        ids: missing,
+        problems,
+        report: details => ctx.run.note("answer:invalid", details),
+      })) {
         if (row.verdict !== "keep" && row.verdict !== "revise" && row.verdict !== "drop") continue;
         if (typeof row.confidence !== "number" || !Number.isFinite(row.confidence)) continue;
         const note = text(row.note);
@@ -695,9 +714,11 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
     const documentById = new Map(documents.map((document) => [document.id, document]));
     const sectionsByDocument = new Map(documents.map(document => [document.id, [] as ExtractionSection[]]));
     for (const section of sections) sectionsByDocument.get(section.document.id)!.push(section);
+    const sectionFor = (candidate: GapCandidate) =>
+      candidate.source_section ? sectionsByDocument.get(candidate.document_id)?.[candidate.source_section - 1] : undefined;
     const ground = (candidate: GapCandidate): GapCandidate => {
       const documentBlocks = documentById.get(candidate.document_id)?.blocks ?? [];
-      const section = candidate.source_section ? sectionsByDocument.get(candidate.document_id)?.[candidate.source_section - 1] : undefined;
+      const section = sectionFor(candidate);
       if (ctx.execution_scope === "development") {
         return section
           ? { ...candidate, block_id: quotedBlock(section.blocks, candidate.source_quote, candidate.proposed_block_id) }
@@ -718,10 +739,6 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
     };
     // The kernel hands similar past reviewer decisions (worked examples, KAN-79) to the proposer; the critic and judge see them too.
     let reviewerHints = "";
-    // The model judge runs as soon as the proposer's last revision is in; the
-    // kernel's synchronous judge step then reports its decisions.
-    let decisions: Map<string, JudgeDecision> | null = null;
-
     const outcome = await runAgenticCycle<GapCandidate>(ctx, "S2", {
       subjectOf: (candidate) => candidate.id,
       proposer: {
@@ -763,17 +780,6 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
           }
           candidates = candidates.map(ground);
           candidates = reconcileSections(candidates, row => [row.statement, row.domain]);
-          if (round === PROPOSER_CRITIC_EXCHANGES + 1) {
-            const grounded = candidates.filter((candidate) => !candidate.citation_error);
-            decisions =
-              grounded.length === 0
-                ? new Map()
-                : await ctx.run.step(
-                    "judge:model",
-                    () => judgeWithModel(ctx, { candidates: grounded, critiques, planGaps, hints }),
-                    `${grounded.length} candidate(s) for the model judge`,
-                  );
-          }
           return candidates;
         },
       },
@@ -790,6 +796,7 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
         const reviews = await reviewWithModel(ctx, {
           candidates,
           documents: documentById,
+          sectionFor,
           planGaps,
           hints: reviewerHints,
           round,
@@ -805,7 +812,7 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
           };
         });
       },
-      judge: ({ candidates, critiques }): JudgedCandidate<GapCandidate>[] => {
+      judge: async ({ candidates, critiques }): Promise<JudgedCandidate<GapCandidate>[]> => {
         if (isTestStub()) {
           return candidates.map((candidate) => ({
             candidate,
@@ -815,8 +822,14 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
             note: candidate.citation_error ?? "Test stub: no model judge was called.",
           }));
         }
-        const decided = decisions;
-        if (!decided) throw new Error("The model judge did not run. Nothing was saved; " + REMEDY);
+        const grounded = candidates.filter((candidate) => !candidate.citation_error);
+        const decided = grounded.length === 0
+          ? new Map<string, JudgeDecision>()
+          : await ctx.run.step(
+              "judge:model",
+              () => judgeWithModel(ctx, { candidates: grounded, critiques, planGaps, hints: reviewerHints }),
+              `${grounded.length} candidate(s) for the model judge`,
+            );
         return candidates.map((candidate) => {
           if (candidate.citation_error) {
             return { candidate, subject: candidate.id, verdict: "reject", score: 0, note: candidate.citation_error };

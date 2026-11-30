@@ -3,7 +3,7 @@ import {
   clickRunStage,
   evalValue,
   expectRouteIsHonest,
-  expectThreeExchanges,
+  expectAgenticExchanges,
   runStage,
   seedParsed,
 } from "../support/synapse";
@@ -35,13 +35,13 @@ test.describe("S2 evidence gap extraction", () => {
     await expect(page.getByText(/gap candidates? accepted/).first()).toBeVisible();
   });
 
-  test("debates three proposer↔critic exchanges before the judge", async ({ request }) => {
+  test("reviews gap candidates before the judge", async ({ request }) => {
     const result = await runStage<GapExtractOutput>(request, "S2", { dry_run: true });
-    const { rounds } = await expectThreeExchanges(request, result.run_id);
+    const { rounds } = await expectAgenticExchanges(request, result.run_id);
     expect(rounds[0]!.in).toBeGreaterThan(0);
     // The dialogue can only shrink or hold the candidate set, never grow it.
-    expect(rounds[2]!.out).toBeLessThanOrEqual(rounds[0]!.in);
-    expect(evalValue(result, "exchanges")).toBe(3);
+    expect(rounds.at(-1)!.out).toBeLessThanOrEqual(rounds[0]!.in);
+    expect(evalValue(result, "exchanges")).toBe(rounds.length);
     expect(evalValue(result, "dialogue_retention")).toBeGreaterThanOrEqual(0);
   });
 

@@ -2,12 +2,24 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { copyFile, cp, mkdir, mkdtemp, writeFile, rm, symlink } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { copyFile, cp, mkdir, mkdtemp, realpath, writeFile, rm, symlink } from "node:fs/promises";
+import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 export const CANDIDATE_INSTRUCTION = "Candidate instruction: separate timing from importance.";
 export type LearningProviderCall = { system: string; user: string; purpose: "prompt-revision" | "priority-critic" | "priority-suggester" };
+
+/** Find the narrowest directory containing both paths for Turbopack resolution. */
+function sharedRoot(first: string, second: string): string {
+  let root = resolve(first);
+  const target = resolve(second);
+  while (relative(root, target).startsWith("..")) {
+    const parent = resolve(root, "..");
+    if (parent === root) return root;
+    root = parent;
+  }
+  return root;
+}
 
 /** Start a loopback-only provider; unrecognised prompts fail rather than inventing evidence. */
 export async function startLearningBrowserServer() {
@@ -79,8 +91,12 @@ export async function startLearningBrowserServer() {
       await symlink(join(root, name), join(projectDir, name));
     }
     await copyFile("tsconfig.json", join(projectDir, "tsconfig.json"));
+    // Worktrees may expose node_modules through a sibling-worktree symlink.
+    // Turbopack rejects a linked dependency outside its configured root, so make
+    // that root cover both this disposable project and the resolved dependency.
+    const turbopackRoot = sharedRoot(projectDir, await realpath(join(root, "node_modules")));
     await writeFile(join(projectDir, "next.config.mjs"), `import config from ${JSON.stringify(pathToFileURL(join(root, "next.config.ts")).href)};
-export default { ...config, turbopack: { ...config.turbopack, root: ${JSON.stringify(root)} } };
+export default { ...config, turbopack: { ...config.turbopack, root: ${JSON.stringify(turbopackRoot)} } };
 `);
     provider.listen(0, "127.0.0.1");
     await once(provider, "listening");

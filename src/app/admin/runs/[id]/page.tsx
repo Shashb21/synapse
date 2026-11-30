@@ -160,8 +160,8 @@ export default async function RunDetailPage({
             Proposer ↔ critic exchanges
           </h2>
           <p className="text-caption text-muted-foreground">
-            Locked: three exchanges before the judge sees anything. Each row is one critic response and
-            the revision the proposer made in answer to it.
+            The judge sees the proposal after up to three exchanges. Each row shows a critique and any
+            revision made in response.
           </p>
           <div className="overflow-x-auto border border-border bg-card rounded-lg">
             <table className="w-full text-caption">

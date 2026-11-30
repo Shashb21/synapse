@@ -218,8 +218,12 @@ describe("S6 on the model path", () => {
     expect(output.mode).toBe("llm");
     const proposer = calls.filter((call) => role(call) === "split-proposer");
     expect(proposer).toHaveLength(2);
-    expect(calls.filter((call) => role(call) === "split-critic")).toHaveLength(3);
-    expect(calls.filter((call) => role(call) === "split-judge")).toHaveLength(1);
+    const criticCalls = calls.filter((call) => role(call) === "split-critic");
+    expect(criticCalls.length).toBeGreaterThanOrEqual(1);
+    expect(criticCalls.length).toBeLessThanOrEqual(3);
+    const judgeCalls = calls.filter((call) => role(call) === "split-judge");
+    expect(judgeCalls).toHaveLength(1);
+    expect(calls.indexOf(judgeCalls[0]!)).toBeGreaterThan(calls.indexOf(criticCalls.at(-1)!));
 
     // The model gets the facts — gap, needs, mapped tactics with their coverage — and no draft split.
     const first = proposer[0]!.body;

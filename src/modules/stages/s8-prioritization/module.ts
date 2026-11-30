@@ -10,9 +10,10 @@ import { nowIso } from "@/modules/kernel/ids";
 import { registerModule } from "@/modules/kernel/registry";
 import { PROPOSER_CRITIC_EXCHANGES, runAgenticCycle } from "@/modules/kernel/agentic";
 import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
+import { modelRows } from "@/modules/kernel/model-rows";
 import { NoRouteError } from "@/modules/llm/provider";
 import { recordEdit } from "@/modules/kernel/edit-records";
-import type { Actor, ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
+import type { Actor, CompletionRole, ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
 import { displayedGapStatus, gapPrioritizationReadiness, isLiveGap } from "@/lib/iegp/engine";
 import { isTacticDate } from "@/lib/iegp/tactic-dates";
 import { enteredAssetDetails } from "@/lib/iegp/asset";
@@ -179,11 +180,6 @@ const PRIORITY_PROMPT_BYTES = 48_000;
 const GAPS_PER_PRIORITY_CALL = 8;
 const REFERENCE_EXCERPT_CHARS = 2_000;
 
-type PriorityAnswer = {
-  gap_id?: string; scores?: Record<string, unknown>; rationale?: string; references?: unknown;
-  verdict?: string; confidence?: unknown; note?: string;
-};
-
 async function priorityAnswers<T extends { id: string } | { gap_id: string }>(
   ctx: ModuleContext,
   args: {
@@ -193,22 +189,27 @@ async function priorityAnswers<T extends { id: string } | { gap_id: string }>(
     reply: "gaps" | "reviews";
     purpose: string;
     system: string;
+    role: CompletionRole;
   },
-): Promise<PriorityAnswer[]> {
+): Promise<Map<string, Record<string, unknown>>> {
   const { rows, header, field, system } = args;
   const encode = (batch: T[]) => JSON.stringify({ ...header, [field]: batch });
   const overhead = Buffer.byteLength(system) + Buffer.byteLength(encode([]));
   const idOf = (row: T) => "id" in row ? row.id : row.gap_id;
-  const answers: PriorityAnswer[] = [];
+  const answers = new Map<string, Record<string, unknown>>();
   let batch: T[] = [];
   let size = overhead;
   async function send() {
-    const requested = new Set(batch.map(idOf));
-    const payload = await ctx.complete({ system, user: encode(batch), purpose: args.purpose }) as Record<string, unknown>;
-    const result = payload?.[args.reply];
-    if (Array.isArray(result)) {
-      answers.push(...result.filter((row): row is PriorityAnswer => requested.has(row?.gap_id)));
-    }
+    const payload = await ctx.complete({ role: args.role, system, user: encode(batch), purpose: args.purpose });
+    const rows = modelRows({
+      payload,
+      field: args.reply,
+      idField: "gap_id",
+      ids: batch.map(idOf),
+      problems: new Map(),
+      report: (details) => ctx.run.note("answer:invalid", details),
+    });
+    for (const [id, row] of rows) answers.set(id, row);
   }
   for (const row of rows) {
     const bytes = Buffer.byteLength(JSON.stringify(row));
@@ -229,9 +230,10 @@ async function priorityAnswers<T extends { id: string } | { gap_id: string }>(
 
 async function llmScores(
   ctx: ModuleContext,
-  args: Parameters<typeof promptContext>[0] & { gaps: PromptGap[]; retry: boolean },
+  args: Parameters<typeof promptContext>[0] & { gaps: PromptGap[]; retry: boolean; role: "proposer" | "reviser" },
 ): Promise<Map<string, Suggestion>> {
   const answers = await priorityAnswers(ctx, {
+    role: args.role,
     system: PRIORITY_SYSTEM, purpose: "priority-suggester", field: "gaps", reply: "gaps",
     rows: args.gaps,
     header: {
@@ -242,22 +244,24 @@ async function llmScores(
     },
   });
   const map = new Map<string, Suggestion>();
-  for (const row of answers) {
-    if (!row.gap_id) continue;
+  for (const [gapId, row] of answers) {
+    const rawScores = row.scores && typeof row.scores === "object"
+      ? row.scores as Record<string, unknown>
+      : {};
     const scores: Record<string, number> = {};
     for (const axis of args.axes) {
-      const value = row.scores?.[axis.id];
+      const value = rawScores[axis.id];
       if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100) {
         scores[axis.id] = Math.round(value);
       }
     }
-    const rationale = (row.rationale ?? "").trim();
+    const rationale = typeof row.rationale === "string" ? row.rationale.trim() : "";
     // Incomplete rows are left out so the caller asks again for them.
-    if (!rationale || args.axes.some((axis) => typeof scores[axis.id] !== "number" && row.scores?.[axis.id] !== null)) continue;
-    const supplied = args.gaps.find(gap => gap.id === row.gap_id)?.references ?? [];
+    if (!rationale || args.axes.some((axis) => typeof scores[axis.id] !== "number" && rawScores[axis.id] !== null)) continue;
+    const supplied = args.gaps.find(gap => gap.id === gapId)?.references ?? [];
     const references = inspectSuppliedJudgementReferences(supplied, row.references)
       .map(({ entity_type, entity_id, reason }) => ({ entity_type, entity_id, reason }));
-    map.set(row.gap_id, { scores, rationale, references });
+    map.set(gapId, { scores, rationale, references });
   }
   return map;
 }
@@ -271,6 +275,7 @@ async function llmReviews(
   },
 ): Promise<Map<string, Review>> {
   const answers = await priorityAnswers(ctx, {
+    role: "critic",
     system: CRITIC_SYSTEM, purpose: "priority-critic", field: "placements", reply: "reviews",
     rows: args.placements,
     header: {
@@ -280,13 +285,12 @@ async function llmReviews(
     },
   });
   const map = new Map<string, Review>();
-  for (const row of answers) {
-    if (!row.gap_id) continue;
+  for (const [gap_id, row] of answers) {
     if (row.verdict !== "keep" && row.verdict !== "revise") continue;
     if (typeof row.confidence !== "number" || !Number.isFinite(row.confidence)) continue;
-    const note = (row.note ?? "").trim();
+    const note = typeof row.note === "string" ? row.note.trim() : "";
     if (!note) continue;
-    map.set(row.gap_id, {
+    map.set(gap_id, {
       verdict: row.verdict,
       confidence: Math.max(0, Math.min(100, Math.round(row.confidence))),
       note,
@@ -420,6 +424,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
             ask: (missing, attempt) =>
               llmScores(ctx, {
                 ...shared(),
+                role: round === 1 ? "proposer" : "reviser",
                 retry: attempt > 1,
                 gaps: missing.map((id) => {
                   const gap = gapById.get(id)!;

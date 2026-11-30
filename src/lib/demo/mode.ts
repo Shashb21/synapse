@@ -1,5 +1,6 @@
 import { scopedWorkspaceId } from "@/modules/workspaces/context";
 import { getWorkspace, type Workspace } from "@/modules/workspaces/store";
+import { replayExecutionFor } from "./replay";
 import { isDemoRecordingId, VELMARA_DEMO_FIXTURE } from "./replay-provider";
 import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
 
@@ -26,13 +27,13 @@ export function isRecordingDemo(): boolean {
 export type DemoExecution = {
   workspace_id: string;
   fixture: typeof VELMARA_DEMO_FIXTURE;
-} & ({ mode: "replay" } | { mode: "record"; recording_id: string });
+} & ({ mode: "replay"; final_revision_critique?: boolean } | { mode: "record"; recording_id: string });
 
 /** Only authenticated customer walkthrough entry points supply their verified workspace. */
 export function demoExecutionFor(workspace: Pick<Workspace, "id" | "demo_mode"> | null): DemoExecution | undefined {
   if (!workspace?.demo_mode) return undefined;
   const demo = { workspace_id: workspace.id, fixture: VELMARA_DEMO_FIXTURE } as const;
-  if (!isRecordingDemo()) return { ...demo, mode: "replay" };
+  if (!isRecordingDemo()) return replayExecutionFor(workspace.id);
   const recording_id = process.env.SYNAPSE_DEMO_RECORDING_ID ?? "";
   if (!isDemoRecordingId(recording_id)) {
     throw new TrustedApplicationError("Set a new recording ID for the Velmara demo before attempting a live recording.", "demo_recording_id_required", 409);

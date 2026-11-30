@@ -296,7 +296,7 @@ export async function stageSignals(request: APIRequestContext, runId: string) {
     run: RunRecord;
     edits: { rationale: string; field: string; action: string; entity_id: string; stage: string }[];
     signals: { rationale: string; kind: string; subject: string; stage: string }[];
-    evals: { stage: string; metrics: EvalScore[]; passed: boolean }[];
+    evals: { run_id: string | null; stage: string; metrics: EvalScore[]; passed: boolean | null }[];
   };
 }
 
@@ -362,27 +362,35 @@ export function exchangesOf(run: RunRecord): AgenticRoundRow[] {
   return (step?.data as AgenticRoundRow[] | undefined) ?? [];
 }
 
-/**
- * The locked agentic shape: three proposer↔critic exchanges, each with a revision,
- * and the judge only after the last one.
- */
-export async function expectThreeExchanges(request: APIRequestContext, runId: string) {
+/** Verify the trace records each actual exchange and judges after review. */
+export async function expectAgenticExchanges(request: APIRequestContext, runId: string) {
   const run = await runRecord(request, runId);
-  const names = run.steps.map((step) => step.name);
-  expect(names, `${run.stage} should open with a proposal`).toContain("round1:proposer");
-  for (const round of [1, 2, 3]) {
-    expect(names, `${run.stage} round ${round} critic`).toContain(`round${round}:critic`);
-    expect(names, `${run.stage} round ${round} revision`).toContain(`round${round}:proposer-revise`);
-  }
-  expect(names).toContain("judge");
-  expect(
-    names.indexOf("judge"),
-    `${run.stage} judge must come after the third exchange`,
-  ).toBeGreaterThan(names.indexOf("round3:critic"));
-
   const rounds = exchangesOf(run);
-  expect(rounds.map((round) => round.round)).toEqual([1, 2, 3]);
-  expect(evalValue(run, "exchanges")).toBe(3);
+  expect(rounds.length, `${run.stage} must record at least one exchange`).toBeGreaterThan(0);
+  expect(rounds.length, `${run.stage} may open at most three exchanges`).toBeLessThanOrEqual(3);
+  expect(rounds.map((round) => round.round)).toEqual(rounds.map((_, index) => index + 1));
+
+  const names = run.steps.map((step) => step.name);
+  const dialogue = names.filter((name) =>
+    /^round\d+:(proposer|critic|proposer-revise)$/.test(name) || name === "judge",
+  );
+  const expectedDialogue = ["round1:proposer"];
+  for (const round of rounds) {
+    expectedDialogue.push(`round${round.round}:critic`);
+    if (round.to_revise + round.dropped > 0) {
+      expectedDialogue.push(`round${round.round}:proposer-revise`);
+    } else {
+      expect(round.round, "An all-keep critique must end the debate").toBe(rounds.length);
+      expect(round.out).toBe(round.in);
+    }
+  }
+  expectedDialogue.push("judge");
+  expect(dialogue).toEqual(expectedDialogue);
+  if (names.includes("round3:critic-final")) {
+    expect(names.indexOf("round3:critic-final")).toBeGreaterThan(names.indexOf("round3:proposer-revise"));
+    expect(names.indexOf("round3:critic-final")).toBeLessThan(names.indexOf("judge"));
+  }
+  expect(evalValue(run, "exchanges")).toBe(rounds.length);
   expect(run.evals.some((score) => score.name === "dialogue_retention")).toBeTruthy();
   expect(run.evals.some((score) => score.name === "critic_score_gain")).toBeTruthy();
   return { run, rounds };

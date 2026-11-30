@@ -33,11 +33,21 @@ export type Recording = {
   version: 3;
   fixture: typeof VELMARA_DEMO_FIXTURE;
   recorded_at: string | null;
+  /** Absent in historical recordings that stop after the third reviser. */
+  final_revision_critique?: true;
   capture?: { recording_id: string; started_at: string; ended_at: string };
   calls: RecordedCall[];
 };
 
 const RECORDING = recordingFile as Recording;
+
+/** Tie the playback dialogue to the same recording used for exact request matching. */
+export function replayExecutionFor(workspaceId: string, recording: Recording = RECORDING) {
+  const execution = { workspace_id: workspaceId, fixture: recording.fixture, mode: "replay" as const };
+  return recording.final_revision_critique === true
+    ? { ...execution, final_revision_critique: true as const }
+    : execution;
+}
 
 const kindOf = (id: string) => id.match(/^[A-Za-z]+/)?.[0];
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");

@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { fillNameIfAsked, freshWorkspace } from "./support/session";
-import { firstOpenGap, iegpAction, preparePrioritizationInventory, resolveFinalPlanGaps, seedTimelineStudy, selectedWorkspaceId } from "./support/synapse";
+import { expectAgenticExchanges, firstOpenGap, iegpAction, preparePrioritizationInventory, resolveFinalPlanGaps, seedTimelineStudy, selectedWorkspaceId } from "./support/synapse";
 
 const ACTOR = { actor_name: "E2E Platform", actor_function: "medical_affairs" };
 
@@ -76,13 +76,10 @@ test.describe("platform surfaces", () => {
     await expect(page.getByText(/accept_rate/).first()).toBeVisible();
     await expect(page.getByText("test stub").first()).toBeVisible();
 
-    // Locked: three proposer↔critic exchanges, all of them in the trace.
+    const { rounds } = await expectAgenticExchanges(page.request, traced.id);
     await expect(page.getByRole("heading", { name: /proposer ↔ critic exchanges/i })).toBeVisible();
-    for (const round of ["Round 1", "Round 2", "Round 3"]) {
-      await expect(page.getByRole("cell", { name: round, exact: true })).toBeVisible();
-    }
-    for (const step of ["round1:critic", "round2:proposer-revise", "round3:critic"]) {
-      await expect(page.getByRole("heading", { name: step, exact: true })).toBeVisible();
+    for (const { round } of rounds) {
+      await expect(page.getByRole("cell", { name: `Round ${round}`, exact: true })).toBeVisible();
     }
   });
 

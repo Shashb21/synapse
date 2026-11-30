@@ -235,7 +235,11 @@ describe("S3 on the model path", () => {
     const { output } = await tacticExtractModule.run(input(), ctx);
     expect(output.mode).toBe("llm");
     const critic = calls.filter((call) => call.purpose === "tactic-critic");
-    expect(critic).toHaveLength(3);
+    expect(critic.length).toBeGreaterThanOrEqual(1);
+    expect(critic.length).toBeLessThanOrEqual(3);
+    const judge = calls.filter((call) => call.purpose === "tactic-judge");
+    expect(judge).toHaveLength(1);
+    expect(calls.indexOf(judge[0]!)).toBeGreaterThan(calls.indexOf(critic.at(-1)!));
     for (const call of critic) {
       expect(idsOf(call, "candidates")).toHaveLength(2);
       expect((call.body!.library as { id: string }[]).map((row) => row.id)).toContain(libraryId);
@@ -304,6 +308,9 @@ describe("S3 on the model path", () => {
     });
     await tacticExtractModule.run(input(), ctx);
     const reviews = calls.filter(call => call.purpose === "tactic-critic");
+    const firstCandidate = (reviews[0]!.body?.candidates as { review_criteria?: string; source_quote: string; source_block?: { text: string } }[])[0]!;
+    expect(firstCandidate.review_criteria).toMatch(/source-described tactics/i);
+    expect(firstCandidate.source_block?.text).toContain(firstCandidate.source_quote);
     expect(idsOf(reviews[1]!, "candidates")).toEqual([idsOf(reviews[0]!, "candidates")[1]]);
     expect(reviews[1]!.body?.candidates).toEqual([expect.objectContaining({ problem: expect.stringMatching(/duplicate/i) })]);
   });

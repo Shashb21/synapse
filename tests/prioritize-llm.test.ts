@@ -203,7 +203,9 @@ describe("S8 on the model path", () => {
     expect(output.mode).toBe("llm");
     const suggester = calls.filter((call) => call.purpose === "priority-suggester");
     const critic = calls.filter((call) => call.purpose === "priority-critic");
-    expect(critic).toHaveLength(3);
+    // After the revision is accepted, the unchanged candidate set stops the
+    // dialogue before an unnecessary third critic request.
+    expect(critic).toHaveLength(2);
     // Round 1 scores both; the one revision only re-scores the gap the critic named.
     expect(suggester).toHaveLength(2);
     expect(new Set(gapIdsOf(suggester[0]!))).toEqual(new Set([a, b]));
@@ -219,6 +221,35 @@ describe("S8 on the model path", () => {
       expect(row).toMatchObject({ references: [], support_status: "unsupported" });
       expect(row.suggested_band).toBe(quadrantBand({ xAxis: axis(X), yAxis: axis(Y), scores: row.axis_scores }));
     }
+  });
+
+  it("retries only the gap whose duplicate critic review is invalid", async () => {
+    const [a, b] = ids as [string, string];
+    let criticCalls = 0;
+    const { ctx, calls } = context((call) => {
+      if (call.purpose === "priority-suggester") {
+        return scored(gapIdsOf(call), { [X]: 80, [Y]: 75 });
+      }
+      criticCalls += 1;
+      if (criticCalls === 1) {
+        return {
+          reviews: [
+            { gap_id: a, verdict: "keep", confidence: 80, note: `first review of ${a}` },
+            { gap_id: a, verdict: "revise", confidence: 80, note: `conflicting review of ${a}` },
+            { gap_id: b, verdict: "keep", confidence: 80, note: `review of ${b}` },
+          ],
+        };
+      }
+      return reviewed(reviewIdsOf(call));
+    });
+
+    const { output } = await prioritizationModule.run(input(), ctx);
+
+    const critics = calls.filter((call) => call.purpose === "priority-critic");
+    expect(critics).toHaveLength(2);
+    expect(new Set(reviewIdsOf(critics[0]!))).toEqual(new Set([a, b]));
+    expect(reviewIdsOf(critics[1]!)).toEqual([a]);
+    expect(new Set(output.placements.map((placement) => placement.gap_id))).toEqual(new Set([a, b]));
   });
 
   it("retains explicit unknown scores without manufacturing a band in the database", async () => {

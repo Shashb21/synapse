@@ -1,5 +1,5 @@
 import { inEvaluationIsolation } from "./evaluation-isolation";
-import { saveReplaySnapshot } from "./decision-replay";
+import { evidenceHash, saveReplaySnapshot } from "./decision-replay";
 import type { EvalScore, ModuleContext, StageId } from "./contracts";
 import { canPrompt } from "./routing";
 import { NoRouteError } from "@/modules/llm/provider";
@@ -8,14 +8,17 @@ import { similarExamples, learningExclusions, workedExamplesAsPrompt, type Decis
 import { isDemoModeWorkspace } from "@/lib/demo/mode";
 
 /**
- * Locked shape of every agentic stage: propose → critique → revise, three times,
- * and only then the judge. One exchange is one critic response plus the revision
- * the proposer makes in answer to it.
+ * Shared shape of every agentic stage: propose → critique → revise, with at
+ * most three revision opportunities. The judge receives direct evidence for
+ * the final candidate revision, and the loop stops when more dialogue cannot
+ * change that evidence.
  */
 export const PROPOSER_CRITIC_EXCHANGES = 3;
 
 export type Critique = {
   subject: string;
+  /** Immutable identity of the candidate revision the kernel presented to the critic. */
+  revision?: string;
   verdict: "keep" | "revise" | "drop";
   note: string;
   /** 0–100 confidence that this candidate belongs in the output. */
@@ -62,7 +65,8 @@ export type AgenticCycle<C> = {
     local: (args: ProposerArgs<C>) => C[] | Promise<C[]>;
   };
   critic: (candidates: C[], round: number) => Promise<Critique[]> | Critique[];
-  judge: (args: { candidates: C[]; critiques: Critique[] }) => JudgedCandidate<C>[];
+  /** Runs after the kernel has obtained evidence for the final candidate revisions. */
+  judge: (args: { candidates: C[]; critiques: Critique[] }) => Promise<JudgedCandidate<C>[]> | JudgedCandidate<C>[];
 };
 
 export type AgenticRound = {
@@ -93,7 +97,7 @@ export type AgenticOutcome<C> = {
    * against them. They never reach the judge, so without this they would vanish
    * from the record.
    */
-  withdrawn: { subject: string; note: string; score: number; issues?: string[] }[];
+  withdrawn: { subject: string; revision?: string; note: string; score: number; issues?: string[] }[];
   judged: JudgedCandidate<C>[];
   accepted: C[];
   rejected: JudgedCandidate<C>[];
@@ -150,13 +154,82 @@ async function workedExamplesFor(ctx: ModuleContext, stage: StageId, learning: L
   }
 }
 
-type CriticObservation = Pick<Critique, "subject" | "score">;
+type CriticObservation = Pick<Critique, "subject" | "score" | "issues">;
+
+type CriticEvidence = {
+  critiques: Critique[];
+  incomplete: { subject: string; reason: "duplicate_candidate_subject" | "missing" | "duplicate" }[];
+};
+
+/** The model never supplies this; it binds a critic reply to the exact presented value. */
+function candidateRevision<C>(candidate: C): string {
+  return evidenceHash(candidate);
+}
+
+function candidateSignature<C>(candidates: C[], subjectOf: (candidate: C) => string): string[] {
+  return candidates
+    .map((candidate) => `${subjectOf(candidate)}:${candidateRevision(candidate)}`)
+    .sort();
+}
+
+function hasSameCandidateRevisions<C>(left: C[], right: C[], subjectOf: (candidate: C) => string): boolean {
+  const leftSignature = candidateSignature(left, subjectOf);
+  const rightSignature = candidateSignature(right, subjectOf);
+  return leftSignature.length === rightSignature.length && leftSignature.every((value, index) => value === rightSignature[index]);
+}
+
+/**
+ * Only a single critic row for a uniquely identified current candidate is usable.
+ * Everything else becomes conservative evidence instead of being accidentally
+ * attributed to another candidate or an earlier revision.
+ */
+function normalizeCritiques<C>(candidates: C[], raw: Critique[], subjectOf: (candidate: C) => string): CriticEvidence {
+  const candidateSubjects = new Map<string, number>();
+  for (const candidate of candidates) {
+    const subject = subjectOf(candidate);
+    candidateSubjects.set(subject, (candidateSubjects.get(subject) ?? 0) + 1);
+  }
+  const rowsBySubject = new Map<string, Critique[]>();
+  for (const critique of raw) {
+    const rows = rowsBySubject.get(critique.subject) ?? [];
+    rows.push(critique);
+    rowsBySubject.set(critique.subject, rows);
+  }
+
+  const incomplete: CriticEvidence["incomplete"] = [];
+  const critiques = candidates.map((candidate) => {
+    const subject = subjectOf(candidate);
+    const candidateCount = candidateSubjects.get(subject) ?? 0;
+    const rows = rowsBySubject.get(subject) ?? [];
+    const reason = candidateCount !== 1
+      ? "duplicate_candidate_subject" as const
+      : rows.length === 0
+        ? "missing" as const
+        : rows.length === 1
+          ? null
+          : "duplicate" as const;
+    if (!reason) return { ...rows[0]!, revision: candidateRevision(candidate) };
+    incomplete.push({ subject, reason });
+    return {
+      subject,
+      revision: candidateRevision(candidate),
+      verdict: "revise" as const,
+      score: 0,
+      note: "Critic evidence is missing or ambiguous for the current candidate revision.",
+      issues: ["critic_evidence_incomplete"],
+    };
+  });
+  return { critiques, incomplete };
+}
 
 /** Only subjects scored once in both rounds support a paired change. */
 export function matchedCriticGain(first: CriticObservation[], last: CriticObservation[]): EvalScore | null {
   function scores(rows: CriticObservation[]) {
     const result = new Map<string, number>();
-    for (const row of rows) result.set(row.subject, result.has(row.subject) ? NaN : row.score);
+    for (const row of rows) {
+      const usable = !row.issues?.includes("critic_evidence_incomplete");
+      result.set(row.subject, result.has(row.subject) || !usable ? NaN : row.score);
+    }
     return result;
   }
   const start = scores(first);
@@ -171,7 +244,7 @@ export function matchedCriticGain(first: CriticObservation[], last: CriticObserv
 /**
  * The loop every agentic stage shares. Stages supply the three roles; the kernel
  * supplies routing, the worked examples that precede the first proposal, the
- * fixed number of exchanges, and a trace with every round in it.
+ * exchange limit, and a trace of the rounds that ran.
  */
 export async function runAgenticCycle<C>(
   ctx: ModuleContext,
@@ -219,17 +292,39 @@ export async function runAgenticCycle<C>(
 
   for (let round = 1; round <= PROPOSER_CRITIC_EXCHANGES; round += 1) {
     const incoming = candidates.length;
-    critiques = await ctx.run.step(
+    const rawCritiques = await ctx.run.step(
       `round${round}:critic`,
       () => cycle.critic(candidates, round),
       `${incoming} candidate(s) under review`,
     );
+    const evidence = normalizeCritiques(candidates, rawCritiques, cycle.subjectOf);
+    critiques = evidence.critiques;
+    if (evidence.incomplete.length > 0) {
+      ctx.run.note("critic-evidence-incomplete", evidence.incomplete, `${evidence.incomplete.length} incomplete critic evidence row(s)`);
+    }
     const scores = critiques.map((critique) => critique.score);
     if (round === 1) firstCritiques = critiques;
     for (const critique of critiques) lastCritiqueBySubject.set(critique.subject, critique);
 
-    // The proposer answers this critique. On the last exchange its answer is what
-    // the judge sees, scored by the critique that produced it.
+    // Current revisions already have sufficient direct evidence. Do not open a
+    // no-op proposal/revision cycle merely to repeat the same judgement.
+    if (critiques.every((critique) => critique.verdict === "keep")) {
+      rounds.push({
+        round,
+        proposer: usedLlm ? "llm" : "local",
+        in: incoming,
+        critiqued: critiques.length,
+        kept: critiques.length,
+        to_revise: 0,
+        dropped: 0,
+        out: candidates.length,
+        avg_score: Math.round(average(scores)),
+      });
+      break;
+    }
+
+    // The proposer answers this critique.
+    const previousCandidates = candidates;
     const revision = await ctx.run.step(
       `round${round}:proposer-revise`,
       () => propose({ hints, round: round + 1, critiques, previous: candidates }),
@@ -249,14 +344,43 @@ export async function runAgenticCycle<C>(
       out: candidates.length,
       avg_score: Math.round(average(scores)),
     });
+
+    // If the reviser left every revision unchanged, the evidence above remains
+    // exactly applicable and another critic call could only repeat it.
+    if (hasSameCandidateRevisions(candidates, previousCandidates, cycle.subjectOf) || candidates.length === 0) break;
+
+    // The last allowed revision changed the candidate set, so collect direct
+    // evidence for the final values without allowing a fourth revision.
+    // Only historical recordings end at the third reviser without final evidence.
+    const demo = ctx.route.demo;
+    if (round === PROPOSER_CRITIC_EXCHANGES && (demo?.mode !== "replay" || demo.final_revision_critique)) {
+      const finalRawCritiques = await ctx.run.step(
+        `round${round}:critic-final`,
+        () => cycle.critic(candidates, round),
+        `${candidates.length} final candidate(s) under review`,
+      );
+      const finalEvidence = normalizeCritiques(candidates, finalRawCritiques, cycle.subjectOf);
+      critiques = finalEvidence.critiques;
+      if (finalEvidence.incomplete.length > 0) {
+        ctx.run.note("critic-evidence-incomplete", finalEvidence.incomplete, `${finalEvidence.incomplete.length} incomplete final critic evidence row(s)`);
+      }
+      for (const critique of critiques) lastCritiqueBySubject.set(critique.subject, critique);
+    }
   }
 
-  const surviving = new Set(candidates.map((candidate) => cycle.subjectOf(candidate)));
-  const judgeCritiques = critiques.filter((critique) => surviving.has(critique.subject));
+  const judgeCandidates = candidates.map((candidate) => ({
+    subject: cycle.subjectOf(candidate),
+    revision: candidateRevision(candidate),
+  }));
+  const surviving = new Set(judgeCandidates.map((candidate) => candidate.subject));
+  const judgeCritiques = critiques.filter((critique) => judgeCandidates.some(
+    (candidate) => candidate.subject === critique.subject && candidate.revision === critique.revision,
+  ));
   const withdrawn = [...lastCritiqueBySubject.values()]
     .filter((critique) => !surviving.has(critique.subject))
     .map((critique) => ({
       subject: critique.subject,
+      revision: critique.revision ?? "",
       note: critique.note,
       score: critique.score,
       issues: critique.issues,
@@ -264,10 +388,14 @@ export async function runAgenticCycle<C>(
   if (withdrawn.length > 0) {
     ctx.run.note("withdrawn-in-dialogue", withdrawn, `${withdrawn.length} candidate(s) never reached the judge`);
   }
+  ctx.run.note("judge:evidence", {
+    candidates: judgeCandidates,
+    critiques: judgeCritiques.map(({ subject, revision }) => ({ subject, revision })),
+  });
   const judged = await ctx.run.step(
     "judge",
     () => cycle.judge({ candidates, critiques: judgeCritiques }),
-    `${candidates.length} candidate(s) after ${PROPOSER_CRITIC_EXCHANGES} exchange(s)`,
+    `${candidates.length} candidate(s) after ${rounds.length} exchange(s)`,
   );
   const accepted = judged.filter((item) => item.verdict === "accept").map((item) => item.candidate);
   const rejected = judged.filter((item) => item.verdict === "reject");

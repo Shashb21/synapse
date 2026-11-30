@@ -115,7 +115,7 @@ function fixture(modelRoute = route, requestBudget?: ProviderRequestBudget) {
             },
             llm: async ({ hints }) => {
               expect(hints).toBe("");
-              const output = await ctx.complete({ purpose: "band", system: "Assign a band", user: input.gap_ids[0], requestBudget });
+              const output = await ctx.complete({ role: "proposer", purpose: "band", system: "Assign a band", user: input.gap_ids[0], requestBudget });
               return [(output as { band: string }).band];
             },
           },
