@@ -25,6 +25,7 @@ function safeError(error: unknown): string {
 }
 function prerequisitesFor(execution: Execution, section: DevelopmentSection): { results: Partial<Record<DevelopmentSection, DevelopmentSectionResult>>; ids: SectionAttempt['prerequisites']; valid: boolean } {
   const results: Partial<Record<DevelopmentSection, DevelopmentSectionResult>> = {}, ids: SectionAttempt['prerequisites'] = {};
+  if ((section === 'matching_coverage' || section === 'partial_splitting') && execution.manifest.reviewed_inputs?.[section]) return { results, ids, valid: true };
   for (const dependency of SECTION_DEPENDENCIES[section]) {
     const own = execution.sections.find(attempt => attempt.section === dependency);
     const frozen = execution.manifest.prerequisites[dependency];
@@ -51,7 +52,7 @@ async function compute(execution: Execution, token: string, section: SectionAtte
       throw new DevelopmentError(409, 'uncertain_call', 'A dispatched call has no replayable receipt. Inspect this execution before starting a fresh attempt.');
     } })(request);
   };
-  const result = await executeDevelopmentSection({ section: section.section, sources: execution.manifest.sources, prerequisites, mode: execution.manifest.config.mode, recorder: run, complete, route: execution.manifest.routes[section.section].proposer!.actual, module_identity: execution.manifest.modules[section.section], prompt_identity: execution.manifest.prompts[section.section] });
+  const result = await executeDevelopmentSection({ section: section.section, sources: execution.manifest.sources, prerequisites, reviewed: section.section === 'matching_coverage' || section.section === 'partial_splitting' ? execution.manifest.reviewed_inputs?.[section.section] : undefined, mode: execution.manifest.config.mode, recorder: run, complete, route: execution.manifest.routes[section.section].proposer!.actual, module_identity: execution.manifest.modules[section.section], prompt_identity: execution.manifest.prompts[section.section] });
   if (ordinal !== execution.calls.filter(call => call.section_id === section.id).length) throw new DevelopmentError(409, 'replay_mismatch', 'The resumed computation consumed a different number of saved replies.');
   return result;
 }

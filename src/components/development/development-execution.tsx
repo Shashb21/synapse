@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { RouteFields } from "./development-route-fields";
 import { CallEvidence, DevelopmentResults } from "./development-results";
 import { DevelopmentComparison } from "./development-comparison";
-import { executionConfigSchema } from "@/modules/development/execution-schema";
+import { executionConfigSchema, executionRouteSchema, SECTION_DEPENDENCIES } from "@/modules/development/execution-schema";
 import { CostPreview, CostStartFields, DevelopmentCosts } from "./development-costs";
 import type { CostControls } from "@/modules/development/cost-schema";
 import { DevelopmentEvaluation } from "./development-evaluation";
@@ -34,6 +34,8 @@ function ExecutionDetail({ execution, metadata }: { execution: Execution; metada
 
     <p>Execution ID: {execution.id} · Created: {execution.created_at} · Updated: {execution.updated_at}</p>
     <details><summary className="cursor-pointer">Provenance and retry policy</summary><div className="space-y-2 pt-2">
+      <p>Generation settings: {execution.manifest.settings_source ?? "historical source unavailable"}</p>
+      <p>Reviewed production inputs: {Object.entries(execution.manifest.reviewed_inputs ?? {}).map(([section, replay]) => `${section}: ${replay.run_id}`).join(", ") || "none recorded"}</p>
       <p>Code version: {execution.manifest.code_identity ?? "unknown"}</p>
       <p>Sources: {(execution.manifest.sources ?? []).map((source) => `${source.id} (${source.sha256})`).join(", ") || "none recorded"}</p>
       <p>References: {(execution.manifest.references ?? []).map((reference) => `${reference.id} (${reference.sha256})`).join(", ") || "none recorded"}</p>
@@ -57,6 +59,8 @@ function ExecutionDetail({ execution, metadata }: { execution: Execution; metada
 /** Manage execution settings and read progress without driving worker delivery. */
 export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; disabled: boolean }) {
   const [costControls, setCostControls] = useState<CostControls>({ allowance_usd: 0, unknown_acknowledged: false });
+  const [settingsSource, setSettingsSource] = useState<"production" | "experimental">("production");
+  const [reviewedRuns, setReviewedRuns] = useState({ matching_coverage: "", partial_splitting: "" });
   const [providers, setProviders] = useState<ProviderKeyView[]>([]);
   const [config, setConfig] = useState<ExecutionConfig | null>(null);
   const [history, setHistory] = useState<Execution[]>([]);
@@ -74,7 +78,12 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
   const [error, setError] = useState("");
   const [copyMessage, setCopyMessage] = useState("");
   const root = `/api/admin/development/${draft.id}/executions`;
-  const comparisonInputs = JSON.stringify([root, draft.revision, config]);
+  const requestConfig = config && (settingsSource === "production" ? { mode: config.mode, evaluator: config.evaluator } : config);
+  const historyConfigJson = JSON.stringify({
+    ...requestConfig, settings_source: settingsSource,
+    reviewed_run_ids: Object.fromEntries(Object.entries(reviewedRuns).filter(([, id]) => id.trim())),
+  });
+  const comparisonInputs = JSON.stringify([root, draft.revision, historyConfigJson]);
   // A result belongs to exactly one controls/source version, including during render.
   const metadata = historyMetadata.inputs === comparisonInputs ? historyMetadata.attempts : {};
 
@@ -92,21 +101,33 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
         if (!catalogResponse.ok || !historyResponse.ok) throw new Error("Unable to load execution settings or history. Reload the page.");
         const catalog = await catalogResponse.json();
         const list = await historyResponse.json();
+        setSettingsSource("production");
+        setReviewedRuns({ matching_coverage: "", partial_splitting: "" });
         const available = (catalog.provider_keys as ProviderKeyView[]).filter((item) => item.auth === "api_key");
         const primary = available.find((item) => item.provider_id === catalog.defaults.primary);
         if (!primary) throw new Error("The default provider is unavailable. Reload the page.");
         const route: ExecutionRoute = { provider_id: primary.provider_id, model: primary.default_model, temperature: 0.2, max_tokens: 16000, fallbacks: ["anthropic-claude", "openai"].filter((id) => id !== primary.provider_id && available.some((item) => item.provider_id === id)) };
         setProviders(available);
         const saved = list.executions[0]?.manifest?.config as ExecutionConfig | undefined;
-        const validRoute = (candidate: ExecutionRoute | undefined) => {
+        const editableRoute = (candidate: ExecutionRoute | undefined) => {
           const provider = available.find((item) => item.provider_id === candidate?.provider_id);
-          return !!candidate && !!provider && provider.models.includes(candidate.model) && Number.isFinite(candidate.temperature) && Number.isInteger(candidate.max_tokens) && Array.isArray(candidate.fallbacks);
+          if (!candidate || !provider?.models.includes(candidate.model)) return undefined;
+          const parsed = executionRouteSchema.safeParse(candidate);
+          return parsed.success ? parsed.data : undefined;
         };
-        const complete = saved && ["standard", "single_pass"].includes(saved.mode) && validRoute(saved.evaluator) && sections.every((section) => {
-          const stage = saved.stages?.[section];
-          return !!stage && validRoute(stage.route) && !!stage.overrides && Object.values(stage.overrides).every(validRoute);
-        });
-        setConfig(complete ? saved : { mode: "standard", stages: Object.fromEntries(sections.map((section) => [section, { route: structuredClone(route), overrides: {} }])) as ExecutionConfig["stages"], evaluator: structuredClone(route) });
+        const mode = saved?.mode === "single_pass" ? "single_pass" : "standard";
+        // Production stages can exceed the limits of the experimental controls.
+        const stages = Object.fromEntries(sections.map((section) => {
+          const stage = saved?.stages?.[section];
+          const overrides: ExecutionConfig["stages"][DevelopmentSection]["overrides"] = {};
+          for (const role of roles) {
+            if (mode === "single_pass" && role !== "proposer") continue;
+            const override = editableRoute(stage?.overrides?.[role]);
+            if (override) overrides[role] = override;
+          }
+          return [section, { route: editableRoute(stage?.route) ?? structuredClone(route), overrides }];
+        })) as ExecutionConfig["stages"];
+        setConfig({ mode, stages, evaluator: editableRoute(saved?.evaluator) ?? structuredClone(route) });
         if (controller.signal.aborted) return;
         setHistory(list.executions); mergeMetadata(list.history ?? {}, controller.signal); setCursor(list.next_cursor ?? null); setDelivery(list.delivery); setSelected(list.executions[0]?.id ?? null);
       } catch (failure) { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Unable to load execution settings."); }
@@ -125,7 +146,7 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
     const controller = new AbortController();
     const timer = window.setInterval(async () => {
       try {
-        const response = await fetch(`${root}/${selectedId}${config ? `?${new URLSearchParams({ config: JSON.stringify(config) })}` : ""}`, { signal: controller.signal, cache: "no-store" });
+        const response = await fetch(`${root}/${selectedId}${config ? `?${new URLSearchParams({ config: historyConfigJson })}` : ""}`, { signal: controller.signal, cache: "no-store" });
         if (!response.ok) throw new Error("Unable to refresh progress. Reload history.");
         const body = await response.json();
         if (!controller.signal.aborted) { setHistory((items) => items.map((item) => item.id === selectedId ? body.execution : item)); mergeMetadata(body.history ?? {}, controller.signal); }
@@ -134,7 +155,7 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
     return () => { controller.abort(); window.clearInterval(timer); };
     // Metadata publishing captures the controls and source version for this poll.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [root, selectedId, selectedStatus, config, draft.revision]);
+  }, [root, selectedId, selectedStatus, config, historyConfigJson, draft.revision]);
 
   /** Recheck the first and retained pages using one invalidation/request policy. */
   async function refreshHistory(pageCursor?: string, signal = freshnessController.current?.inputs === comparisonInputs ? freshnessController.current.controller.signal : undefined) {
@@ -153,7 +174,7 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
     });
     try {
       const params = new URLSearchParams();
-      if (config) params.set("config", JSON.stringify(config));
+      if (config) params.set("config", historyConfigJson);
       if (pageCursor) params.set("cursor", pageCursor);
       const response = await fetch(`${root}?${params}`, { signal, cache: "no-store" });
       if (!response.ok) throw new Error("Unable to reload execution history.");
@@ -165,7 +186,7 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
         // A list page cannot establish freshness for executions retained from older pages.
         const retained = displayedHistory.filter((item) => !executions.some((entry) => entry.id === item.id));
         const detailParams = new URLSearchParams();
-        if (config) detailParams.set("config", JSON.stringify(config));
+        if (config) detailParams.set("config", historyConfigJson);
         const details = await Promise.all(retained.map(async (item) => {
           const detail = await fetch(`${root}/${item.id}?${detailParams}`, { signal, cache: "no-store" });
           if (!detail.ok) throw new Error("Unable to refresh older history freshness.");
@@ -200,25 +221,38 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
     return () => { controller.abort(); window.clearTimeout(timer); };
     // History is intentionally captured when controls or source revision change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config, draft.revision, root, loading]);
+  }, [config, historyConfigJson, draft.revision, root, loading]);
   const latest = (section: DevelopmentSection): SectionAttempt | undefined => history.flatMap((item) => item.sections).find((item) => item.section === section);
-  function prerequisites(target: DevelopmentSection | "all") {
-    const required: DevelopmentSection[] = target === "matching_coverage" ? ["gap_extraction", "tactic_extraction"] : target === "partial_splitting" ? ["gap_extraction", "tactic_extraction", "matching_coverage"] : [];
-    const result: Partial<Record<DevelopmentSection, { attempt_id: string; output_id: string }>> = {};
-    for (const section of required) { const attempt = latest(section); if (!attempt || attempt.status !== "succeeded" || !attempt.result || metadata[attempt.id]?.freshness.current === false) return null; result[section] = { attempt_id: attempt.id, output_id: attempt.result.output_id }; }
-    if (target === "partial_splitting") { const matching = latest("matching_coverage"); if (matching?.prerequisites.gap_extraction !== result.gap_extraction?.attempt_id || matching?.prerequisites.tactic_extraction !== result.tactic_extraction?.attempt_id) return null; }
-    return result;
-  }
   async function run(target: DevelopmentSection | "all") {
-    if (!config) return;
+    if (!requestConfig) return;
     if (!Number.isFinite(costControls.allowance_usd) || costControls.allowance_usd < 0) { setError("Enter a finite nonnegative generation allowance."); return; }
-    const dependencies = prerequisites(target);
-    if (!dependencies) { setError("Prerequisites are missing or stale. Run the required sections again."); return; }
+    const reviewed: Partial<typeof reviewedRuns> = {};
+    const dependencies: Partial<Record<DevelopmentSection, { attempt_id: string; output_id: string }>> = {};
+    function bind(section: DevelopmentSection): boolean {
+      if ((section === "matching_coverage" || section === "partial_splitting") && reviewedRuns[section].trim()) {
+        reviewed[section] = reviewedRuns[section].trim();
+        return true;
+      }
+      return SECTION_DEPENDENCIES[section].every(dependency => {
+        const attempt = latest(dependency);
+        if (!attempt || attempt.status !== "succeeded" || !attempt.result || metadata[attempt.id]?.freshness.current !== true) return false;
+        dependencies[dependency] = { attempt_id: attempt.id, output_id: attempt.result.output_id };
+        return bind(dependency);
+      });
+    }
+    if (target === "all") {
+      for (const section of ["matching_coverage", "partial_splitting"] as const) {
+        if (reviewedRuns[section].trim()) reviewed[section] = reviewedRuns[section].trim();
+      }
+    } else if (!bind(target)) {
+      setError("Prerequisites are missing or stale. Run the required sections again.");
+      return;
+    }
     setPending(true); setError("");
     // Each new execution needs its own acknowledgment, even after a lost response.
     setCostControls(current => ({ ...current, unknown_acknowledged: false }));
     try {
-      const response = await fetch(root, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ revision: draft.revision, target, config, prerequisites: dependencies, cost_controls: costControls }) });
+      const response = await fetch(root, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ revision: draft.revision, target, config: requestConfig, settings_source: settingsSource, reviewed_run_ids: reviewed, prerequisites: dependencies, cost_controls: costControls }) });
       const body = await response.json();
       if (!response.ok) { if (response.status === 409) await refreshHistory(); throw new Error(typeof body.error === "string" ? body.error : "Unable to start execution."); }
       setHistory((items) => [body.execution, ...items]); setSelected(body.execution.id);
@@ -234,7 +268,7 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
     if (!saved || !Object.hasOwn(saved, "mode") || !parsed.success || !completeRoute(saved.evaluator) || !sections.every(section => saved.stages?.[section]?.overrides && completeRoute(saved.stages[section].route) && Object.values(saved.stages[section].overrides).every(completeRoute))) {
       setError("Saved configuration is incomplete or unsupported. It cannot be copied exactly."); return;
     }
-    setConfig(structuredClone(saved)); setError("");
+    setSettingsSource("experimental"); setConfig(structuredClone(saved)); setError("");
     const sourceChanged = JSON.stringify((execution.manifest.sources ?? []).map(source => [source.id, source.sha256, source.parsed_sha256])) !== JSON.stringify(draft.documents.filter(source => source.role === "source").map(source => [source.id, source.sha256, source.parsed_sha256]));
     setCopyMessage(`Copied configuration from execution ${execution.id} (source revision ${execution.manifest.revision}). Review settings, then explicitly Run a section or Run all sections to generate. Source snapshots: ${sourceChanged ? "changed or unavailable compared with the saved execution" : "match the saved execution"}. Current experiment sources and prerequisites apply; the server validates freshness before running.`);
   }
@@ -249,10 +283,13 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
     {!draft.documents.some((item) => item.role === "source") && <p>Add a source snapshot before running.</p>}
     {config && <><label className="block space-y-1">Execution mode<select aria-label="Execution mode" className={selectClass} value={config.mode} onChange={(event) => { const mode = event.target.value as ExecutionConfig["mode"]; setConfig({ ...config, mode, stages: mode === "single_pass" ? Object.fromEntries(sections.map((section) => [section, { ...config.stages[section], overrides: config.stages[section].overrides.proposer ? { proposer: config.stages[section].overrides.proposer } : {} }])) as ExecutionConfig["stages"] : config.stages }); }}><option value="standard">Standard</option><option value="single_pass">Single pass (experimental)</option></select></label>
       <p className="text-muted-foreground">Single pass omits critique, revision and internal acceptance; switching to it removes those role overrides. Structural repair may still make additional calls.</p>
-      {sections.map((section) => <details key={section} className="border-t border-border pt-3"><summary className="cursor-pointer font-medium">{labels[section]} route and roles</summary><div className="space-y-3 pt-3"><RouteFields providers={providers} value={config.stages[section].route} onChange={(route) => setConfig({ ...config, stages: { ...config.stages, [section]: { ...config.stages[section], route } } })} />{roles.map((role) => <div key={role}><label className="flex gap-2 items-center"><input type="checkbox" aria-label={`${roleLabels[role]} override`} disabled={config.mode === "single_pass" && role !== "proposer"} checked={!!config.stages[section].overrides[role]} onChange={(event) => { const overrides = { ...config.stages[section].overrides }; if (event.target.checked) overrides[role] = structuredClone(config.stages[section].route); else delete overrides[role]; setConfig({ ...config, stages: { ...config.stages, [section]: { ...config.stages[section], overrides } } }); }} />{roleLabels[role]} override</label>{config.stages[section].overrides[role] && <div className="mt-3"><RouteFields providers={providers} value={config.stages[section].overrides[role]!} onChange={(route) => setConfig({ ...config, stages: { ...config.stages, [section]: { ...config.stages[section], overrides: { ...config.stages[section].overrides, [role]: route } } } })} /></div>}</div>)}</div></details>)}
+      <label className="block">Generation settings<select className={selectClass} value={settingsSource} onChange={event => setSettingsSource(event.target.value as typeof settingsSource)}><option value="production">Current production routes and parameters</option><option value="experimental">Experimental override</option></select></label>
+      {draft.source_workspace_id && (["matching_coverage", "partial_splitting"] as const).map(section => <label key={section} className="block">{labels[section]} reviewed production run ID (optional)<input className={selectClass} value={reviewedRuns[section]} onChange={event => setReviewedRuns(current => ({ ...current, [section]: event.target.value }))} /></label>)}
+      <p>Without a reviewed run ID, downstream stages use unreviewed experiment outputs.</p>
+      {settingsSource === "experimental" && sections.map((section) => <details key={section} className="border-t border-border pt-3"><summary className="cursor-pointer font-medium">{labels[section]} route and roles</summary><div className="space-y-3 pt-3"><RouteFields providers={providers} value={config.stages[section].route} onChange={(route) => setConfig({ ...config, stages: { ...config.stages, [section]: { ...config.stages[section], route } } })} />{roles.map((role) => <div key={role}><label className="flex gap-2 items-center"><input type="checkbox" aria-label={`${roleLabels[role]} override`} disabled={config.mode === "single_pass" && role !== "proposer"} checked={!!config.stages[section].overrides[role]} onChange={(event) => { const overrides = { ...config.stages[section].overrides }; if (event.target.checked) overrides[role] = structuredClone(config.stages[section].route); else delete overrides[role]; setConfig({ ...config, stages: { ...config.stages, [section]: { ...config.stages[section], overrides } } }); }} />{roleLabels[role]} override</label>{config.stages[section].overrides[role] && <div className="mt-3"><RouteFields providers={providers} value={config.stages[section].overrides[role]!} onChange={(route) => setConfig({ ...config, stages: { ...config.stages, [section]: { ...config.stages[section], overrides: { ...config.stages[section].overrides, [role]: route } } } })} /></div>}</div>)}</div></details>)}
 
       <details className="border-t border-border pt-3"><summary className="cursor-pointer font-medium">Legacy evaluator route (legacy history comparisons only)</summary><div className="pt-3"><p>These settings apply only to older evaluation associations. Use the per-section evaluator settings below for new evaluations.</p><RouteFields providers={providers} value={config.evaluator} onChange={(evaluator) => setConfig({ ...config, evaluator })} /></div></details>
-      <p className="text-muted-foreground">Matching requires current successful gap and tactic extraction. Partial splitting requires those results and matching built from them. Changed settings or sources can make prerequisites stale; the server checks them before every run.</p>
+      <p className="text-muted-foreground">Matching requires current gap and tactic extraction or a reviewed production run. Partial splitting can use a current match or its own reviewed production run. Keep the same reviewed matching run selected when rerunning a split from that match.</p>
       <CostStartFields value={costControls} onChange={setCostControls} />
       <CostPreview root={`/api/admin/development/${draft.id}`} mode={config.mode} />
       <div className="flex flex-wrap gap-2"><Button disabled={!!locked} onClick={() => void run("all")}>Run all sections</Button>{sections.map((section) => <Button key={section} variant="outline" disabled={!!locked} onClick={() => void run(section)}>{latest(section) ? "Rerun" : "Run"} {labels[section]}</Button>)}</div></>}

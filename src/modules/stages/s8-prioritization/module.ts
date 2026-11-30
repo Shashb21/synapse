@@ -889,9 +889,12 @@ async function saveManualDecision(args: ManualDecision, decide: (current: Placem
     await tx.execute(sql`LOCK TABLE gaps IN EXCLUSIVE MODE`);
     await lockObjectiveContext();
     const state = await loadState();
-    requirePrioritizationReadiness(state);
-    const gap = requireOpenGap(state, args.gap_id);
     const [current] = await tx.select().from(placementsTable).where(eq(placementsTable.gap_id, args.gap_id)).for("update");
+    // A context edit deliberately withdraws only this placement's confirmation.
+    // Let its owner revalidate that existing judgement while the broader inventory
+    // remains paused; ordinary placement edits still require full readiness.
+    if (!(confirm && current?.needs_review)) requirePrioritizationReadiness(state);
+    const gap = requireOpenGap(state, args.gap_id);
     if (args.expected_version === undefined || args.expected_version !== (current ? placementVersion(current) : null)) {
       throw new TrustedApplicationError("Priority changed or its version is missing. Your values and reason have not been saved. Close this dialog, refresh the page and review the latest priority, then retry with your reason.");
     }

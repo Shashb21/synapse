@@ -7,6 +7,7 @@ import { evaluatorReplySchema, sectionEvaluatorSchema } from './evaluation-schem
 import { profileInputSchema, criterionSchema, effectiveCriteria } from './profile-schema';
 import { evaluationOutputItems } from './evaluation-scoring';
 import type { FrozenRoute } from './routes';
+import { ROUTE_LIMITS } from '@/modules/kernel/routing';
 import { gapExtractModule } from '@/modules/stages/s2-gap-extract/module';
 import { tacticExtractModule } from '@/modules/stages/s3-tactic-extract/module';
 import { kgMappingModule } from '@/modules/stages/s4-kg-mapping/module';
@@ -26,6 +27,7 @@ export type ComparisonEvaluationPair = {
 };
 export type ComparisonSection = {
   section: DevelopmentSection; compatibility: ComparisonCompatibility;
+  production_limitations?: string[];
   evaluation_pairs: ComparisonEvaluationPair[];
 };
 export type ComparisonResult = {
@@ -57,13 +59,15 @@ function compareField(value: ComparisonCompatibility, name: string, left: unknow
 function nonempty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
-/** Check that a saved route has complete requested settings and resolved model parameters. */
-export function validFrozenRoute(route: FrozenRoute | null | undefined): boolean {
-  // Requested settings use the existing route schema; actual identity belongs to the saved resolution.
+const productionTokenBudget = z.number().int().min(ROUTE_LIMITS.max_tokens.min).max(ROUTE_LIMITS.max_tokens.max);
+const productionRouteSchema = executionRouteSchema.safeExtend({ max_tokens: productionTokenBudget });
+/** Validate a frozen route using the budget range of the settings that produced it. */
+export function validFrozenRoute(route: FrozenRoute | null | undefined, source?: Execution['manifest']['settings_source']): boolean {
+  const requestedSchema = source === 'production' ? productionRouteSchema : executionRouteSchema;
   return Boolean(route && nonempty(route.requested?.provider_id) && nonempty(route.requested?.model)
-    && completeSnapshot(executionRouteSchema, route.requested) && nonempty(route.actual?.provider_id)
+    && completeSnapshot(requestedSchema, route.requested) && nonempty(route.actual?.provider_id)
     && nonempty(route.actual?.model) && Number.isFinite(route.actual?.params?.temperature)
-    && Number.isFinite(route.actual?.params?.max_tokens)
+    && route.actual?.params?.max_tokens === route.requested.max_tokens
     && (route.actual_temperature === null || Number.isFinite(route.actual_temperature)));
 }
 /** Validate saved settings without allowing input-schema defaults to repair missing evidence. */
@@ -166,7 +170,7 @@ function evaluationCompatibility(left: Evaluation, right: Evaluation): Compariso
   compareField(value, 'evaluator_configuration', a.config?.sections?.[section], b.config?.sections?.[section]);
   if (a.route !== null || b.route !== null) compareField(value, 'evaluator_route', a.route, b.route);
   compareField(value, 'evaluator_version', { version: a.version, code_identity: a.code_identity }, { version: b.version, code_identity: b.code_identity });
-  if (a.version !== 1 || b.version !== 1 || !nonempty(a.code_identity) || !nonempty(b.code_identity)) value.missing_evidence.push('evaluator_version');
+  if (![1, 2].includes(a.version) || ![1, 2].includes(b.version) || !nonempty(a.code_identity) || !nonempty(b.code_identity)) value.missing_evidence.push('evaluator_version');
   compareField(value, 'evaluation_sources', documentIdentity(a.sources), documentIdentity(b.sources));
   compareField(value, 'references', documentIdentity(a.references, true), documentIdentity(b.references, true));
   compareField(value, 'reference_configuration', { requested: a.reference_requested, items: a.reference_items, issues: a.reference_issues }, { requested: b.reference_requested, items: b.reference_items, issues: b.reference_issues });
@@ -216,8 +220,19 @@ export function buildComparison(left: ComparisonSide, right: ComparisonSide): Co
     if (!validOutput(la) || !validOutput(ra)) meta.missing_evidence.push('valid_immutable_output');
     compareField(meta, 'source_lineage', la?.result?.source_identity, ra?.result?.source_identity);
     compareField(meta, 'prerequisite_outputs', la?.result?.prerequisite_ids, ra?.result?.prerequisite_ids);
-    for (const attempt of [la, ra]) {
-      if (SECTION_DEPENDENCIES[section].some(dependency => !attempt?.result?.prerequisite_ids?.[dependency])) meta.missing_evidence.push('prerequisite_outputs');
+    const limitations = new Set<string>();
+    const downstream = section === 'matching_coverage' || section === 'partial_splitting';
+    if (downstream && (a?.reviewed_inputs?.[section] || b?.reviewed_inputs?.[section]))
+      compareField(meta, 'reviewed_input_identity', a?.reviewed_inputs?.[section]?.identity, b?.reviewed_inputs?.[section]?.identity);
+    for (const [attempt, manifest] of [[la, a], [ra, b]] as const) {
+      const reviewed = downstream && manifest?.reviewed_inputs?.[section];
+      if (!manifest?.settings_source) limitations.add('Historical production settings unavailable.');
+      if (manifest?.settings_source === 'experimental') limitations.add('Deliberate experimental routing.');
+      if (manifest?.config?.mode === 'single_pass') limitations.add('Single pass omits production review roles.');
+      if (downstream && !reviewed) limitations.add('Reviewed production inputs unavailable. Downstream inputs were generated by the experiment.');
+      if (!downstream) limitations.add('Extraction uses isolated source documents without existing plan state or worked examples.');
+      if (Object.values(manifest?.routes?.[section] ?? {}).some(route => route?.actual?.degraded)) meta.blockers.push('degraded_generation_route');
+      if (!reviewed && SECTION_DEPENDENCIES[section].some(dependency => !attempt?.result?.prerequisite_ids?.[dependency])) meta.missing_evidence.push('prerequisite_outputs');
       if (attempt?.status !== 'succeeded' || attempt.result?.generation_status !== 'succeeded') meta.missing_evidence.push('successful_generation');
     }
     compareField(meta, 'module', a?.modules?.[section], b?.modules?.[section]);
@@ -240,7 +255,7 @@ export function buildComparison(left: ComparisonSide, right: ComparisonSide): Co
     }));
     for (const pair of evaluation_pairs) merge(meta, pair.compatibility);
     finish(meta); merge(compatibility, meta, `${section}:`);
-    sections.push({ section, compatibility: meta, evaluation_pairs });
+    sections.push({ section, compatibility: meta, production_limitations: [...limitations], evaluation_pairs });
   }
   if (!sections.length) compatibility.missing_evidence.push('sections');
   return { left, right, compatibility: finish(compatibility), sections, trial_note: 'Each saved execution is one trial. These observations do not establish statistical superiority.' };

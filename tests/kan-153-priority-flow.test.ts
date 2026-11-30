@@ -86,6 +86,20 @@ it("hides mutation controls from a view-only role", () => {
   expect(host.textContent).not.toMatch(/AI/);
 });
 
+it("keeps revalidation available for a flagged placement while general editing is paused", () => {
+  const reviewGap = { ...gap, needs_review: true };
+  act(() => root.render(createElement(GapPriorityActions, {
+    gap: reviewGap,
+    xAxis: axes[0],
+    yAxis: axes[1],
+    identity,
+    mayPrioritize: false,
+    mayRevalidatePriority: true,
+  })));
+  expect([...host.querySelectorAll("button")].map(button => button.textContent)).toContain("Review changed context and revalidate priority");
+  expect([...host.querySelectorAll("button")].map(button => button.textContent)).not.toContain("Edit scores");
+});
+
 it("confirms an existing draft with a reason and reports confirmation", async () => {
   act(() => root.render(createElement(GapPriorityActions, {
     gap, setting: "1L", xAxis: axes[0], yAxis: axes[1], identity, mayPrioritize: true,

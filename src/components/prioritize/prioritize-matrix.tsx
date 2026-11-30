@@ -345,6 +345,7 @@ export function PrioritizeMatrix({
   yAxis,
   identity,
   mayPrioritize,
+  mayRevalidatePriority = false,
   tacticsUnlocked = false,
 }: {
   scope: string;
@@ -354,6 +355,7 @@ export function PrioritizeMatrix({
   yAxis: PriorityAxis;
   identity: ActionIdentity;
   mayPrioritize: boolean;
+  mayRevalidatePriority?: boolean;
   tacticsUnlocked?: boolean;
 }) {
   const { refresh } = usePageRefresh();
@@ -807,7 +809,7 @@ export function PrioritizeMatrix({
           <GapPanel gapId={selectedId} onClose={() => setSelectedId(null)}
             returnFocusRef={gapTriggerRef}
             refreshVersion={JSON.stringify([gaps.find(gap => gap.gap_id === selectedId)?.version, gaps.find(gap => gap.gap_id === selectedId)?.context_version, tacticsUnlocked])}
-            priorityEditor={{ xAxis, yAxis, setting: scope === "all" ? undefined : scope, identity, mayPrioritize }} />
+            priorityEditor={{ xAxis, yAxis, setting: scope === "all" ? undefined : scope, identity, mayPrioritize, mayRevalidatePriority }} />
           <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
             {unplaced.length > 0 && !busy ? (
               <section aria-label="Gaps not placed yet">

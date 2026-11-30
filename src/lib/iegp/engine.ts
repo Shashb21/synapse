@@ -141,6 +141,12 @@ export function splitLeftoverScopeIds(state: IegpState, gapId: string, addressed
   return [...new Set(all)].filter(id => !addressedIds.includes(id)).sort();
 }
 
+/** An accepted expansion can receive its first assessment while every review lock is open. */
+export function canAssessExpansionPlaceholder(coverage: GapTacticCoverage): boolean {
+  return Boolean(coverage.expansion_id) && coverage.overall === "unassessed" && !coverage.overall_lock.locked
+    && Object.values(coverage.dimensions).every(dimension => !dimension.lock.locked);
+}
+
 export function countingCoverages(
   coverages: GapTacticCoverage[],
   tactics: AddressingTactic[],

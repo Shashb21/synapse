@@ -9,15 +9,16 @@ import type { PriorityAxis } from "@/modules/stages/s8-prioritization/axis-math"
 import type { PrioritizeGap } from "./prioritize-matrix";
 
 /** Existing S8 editors; every submission carries the displayed saved snapshot. */
-export function GapPriorityActions({ gap, xAxis, yAxis, setting, identity, mayPrioritize }: {
+export function GapPriorityActions({ gap, xAxis, yAxis, setting, identity, mayPrioritize, mayRevalidatePriority }: {
   gap: PrioritizeGap; setting?: string; xAxis: PriorityAxis; yAxis: PriorityAxis;
-  identity: ActionIdentity; mayPrioritize: boolean;
+  identity: ActionIdentity; mayPrioritize: boolean; mayRevalidatePriority?: boolean;
 }) {
   const matrix = { x_axis: xAxis.id, y_axis: yAxis.id, displayed_axes: [xAxis, yAxis], setting };
   const [saved, setSaved] = useState<string | null>(null);
   const confirmed = () => setSaved("Priority validated across all settings.");
   const ai = useAiEnabled("prioritization");
   const band = gap.band ?? gap.suggested_band;
+  const mayValidate = mayPrioritize || (mayRevalidatePriority === true && gap.needs_review === true);
   const point = typeof gap.axis_scores?.[xAxis.id] === "number" && typeof gap.axis_scores?.[yAxis.id] === "number";
   return <section className="mb-5 grid gap-2" aria-label="Priority actions">
       <h3 className="text-body font-medium text-foreground">3. Validate priority</h3>
@@ -105,7 +106,7 @@ export function GapPriorityActions({ gap, xAxis, yAxis, setting, identity, mayPr
           size="sm"
         />
       ) : null}
-      {band && mayPrioritize ? (
+      {band && mayValidate ? (
         <ActionDialog onOpenChange={(open) => { if (open) setSaved(null); }} protectUnsavedChanges
           endpoint="/api/plan"
           onSuccess={confirmed}

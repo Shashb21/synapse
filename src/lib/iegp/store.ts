@@ -64,6 +64,7 @@ import {
 } from "./enums";
 import {
   computeGapStatus,
+  canAssessExpansionPlaceholder,
   displayedGapStatus,
   emptyDimensions,
   gapEligibleForMapping,
@@ -2529,7 +2530,7 @@ async function assignTacticToGapChange(args: {
   const existing = state.coverages.find(
     (c) => c.gap_id === args.gap_id && c.tactic_id === args.tactic_id && (c.expansion_id ?? null) === (args.expansion_id ?? null),
   );
-  if (existing && !(args.expansion_id && existing.overall === "unassessed" && !existing.overall_lock.locked && Object.values(existing.dimensions).every((d) => !d.lock.locked))) {
+  if (existing && !canAssessExpansionPlaceholder(existing)) {
     throw new AlreadyAssignedError();
   }
   if (args.require_preview_basis) {
