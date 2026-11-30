@@ -30,9 +30,9 @@ function setup(kind: "reuse" | "expansion" | "new" = "reuse") {
     alternatives_rationale: "Separate studies cannot establish a comparison without compatibility checks; an added analysis takes time and effort.",
     feasibility: {status:"conditional", required_checks:["Confirm comparator availability and design compatibility"]},
     coverage_discrepancy: "Planned output may be relevant; review the recorded partial assessment, preserving it.",
-    deadline: {status:"conditional", explanation:"Confirm existing output availability against the evidence deadline."},
+    deadline: {status:"unknown", explanation:"No precise evidence deadline is recorded."},
   };
-  const scope = {name:"Added comparison",evidence_question:"Can compatible data support comparison?",population:"Adults",outcomes:"OS",geography:"",data_cut:"",analysis:"Post-hoc comparative analysis",instrument:"",study_design:"Post-hoc compatible cohort analysis",gap_coverage:"Added comparator analysis",cost_effort:"Analyst effort",timing:"After access approval",feasibility_risks:"Confirm comparator data compatibility",post_hoc:true,prospective_enrolment:false,protocol_amendment:false,start_date:null,evidence_available:null};
+  const scope = {name:"Added comparison",evidence_question:"Can compatible data support comparison?",population:"Adults",outcomes:"OS",geography:"",data_cut:"",analysis:"Post-hoc comparative analysis",instrument:"",study_design:"Post-hoc compatible cohort analysis",gap_coverage:"Added comparator analysis",cost_effort:"Analyst effort",timing:"After access approval",feasibility_risks:"Confirm comparator data compatibility",post_hoc:true,prospective_enrolment:false,protocol_amendment:false,start_date:null as string | null,evidence_available:null};
   const candidate = {id:`${gap.id}:proposal:1`, gap_id:gap.id,references:[{entity_type:"gap",entity_id:gap.id,reason:"The supplied gap defines this remaining evidence question"}],contract_version:2,proposal_kind:kind,target_tactic_id:kind === "new" ? null : target.id,expansion_scope:kind === "expansion" ? scope : null,comparative_rationale:recommendation.alternatives_rationale,name:kind === "expansion" ? scope.name : "Use recorded output",type:"rwe_study",evidence_question:kind === "expansion" ? scope.evidence_question : "Use the unchanged planned evidence",rationale:"Request coverage review without claiming evidence is delivered.",population:"Adults",comparator:"Unconfirmed",outcomes:"OS",data_source:"Existing planned dataset",study_design:kind === "expansion" ? scope.study_design : "Existing recorded design",duration_months:6,readout_lag_months:1,timing_rationale:"Original planned timing remains authoritative",recommendation};
   if (kind === "reuse") Object.assign(candidate, {type:target.type,evidence_question:target.evidence_question,population:target.population,comparator:target.comparator,outcomes:target.outcomes,data_source:target.data_source,study_design:target.study_design});
   const calls: {purpose:string; body:PromptBody; system:string}[] = [];
@@ -207,13 +207,66 @@ describe("KAN-122 controlled recommendation contract",()=>{
     await expect(ideationModule.run(ideationModule.inputSchema.parse({dry_run:true}),ctx)).rejects.toThrow("complete set of tactic designs");
   });
 
-  it("keeps accepted longer-term work separate from a timely solution",async()=>{
-    const {ctx,candidate}=setup("new");
-    candidate.recommendation.deadline.status="late";
-    candidate.recommendation.deadline.explanation="Useful later but misses the evidence deadline.";
-    const {output}=await ideationModule.run(ideationModule.inputSchema.parse({dry_run:true}),ctx);
-    expect(output.proposals).toHaveLength(1);
-    expect(output.gap_outcomes[0]).toMatchObject({status:"no_timely_option",explanation:expect.stringContaining("deadline")});
+  it("uses recorded reuse readout instead of the model's deadline verdict", async () => {
+    const {ctx, state, gap, target, candidate} = setup();
+    state.objectives.find(objective => objective.id === gap.objective_id)!.evidence_needed_by = "2027-02-28";
+    target.evidence_available = "2027-02-28";
+    candidate.recommendation.deadline.status = "late";
+    const {output} = await ideationModule.run(ideationModule.inputSchema.parse({dry_run:true}), ctx);
+    expect(output.proposals[0]!.recommendation!.deadline.status).toBe("timely");
+    expect(output.gap_outcomes[0]!.status).toBe("options");
+  });
+
+  it("keeps a projected expansion readout after the deadline separate from a timely solution", async () => {
+    const {ctx, state, gap, candidate} = setup("expansion");
+    state.objectives.find(objective => objective.id === gap.objective_id)!.evidence_needed_by = "2027-02-27";
+    candidate.expansion_scope!.start_date = "2027-01-31";
+    candidate.duration_months = 1;
+    candidate.readout_lag_months = 0;
+    candidate.recommendation.deadline.status = "timely";
+    const {output} = await ideationModule.run(ideationModule.inputSchema.parse({dry_run:true}), ctx);
+    expect(output.proposals[0]!.recommendation!.deadline).toMatchObject({status:"late", explanation:expect.stringContaining("2027-02-28")});
+    expect(output.gap_outcomes[0]!.status).toBe("no_timely_option");
+  });
+
+  it.each([
+    ["2027-03-31", "late"],
+    ["2027-02-28", "conditional"],
+  ] as const)("uses the expansion's proposed readout %s as %s", async (readout, status) => {
+    const {ctx, state, gap, candidate} = setup("expansion");
+    state.objectives.find(objective => objective.id === gap.objective_id)!.evidence_needed_by = "2027-02-28";
+    Object.assign(candidate.expansion_scope!, {start_date: "2027-01-01", evidence_available: readout});
+    candidate.duration_months = 1;
+    candidate.readout_lag_months = 0;
+
+    const {output} = await ideationModule.run(ideationModule.inputSchema.parse({dry_run:true}), ctx);
+
+    expect(output.proposals[0]!.recommendation!.deadline).toMatchObject({status, explanation:expect.stringContaining(readout)});
+    expect(output.proposals[0]!.recommendation!.feasibility.required_checks).toContain("Confirm the proposed evidence availability date.");
+  });
+
+  it("uses an expansion's proposed readout even when its start is not yet scheduled", async () => {
+    const {ctx, state, gap, candidate} = setup("expansion");
+    state.objectives.find(objective => objective.id === gap.objective_id)!.evidence_needed_by = "2027-02-28";
+    Object.assign(candidate.expansion_scope!, {start_date: null, evidence_available: "2027-03-31"});
+    candidate.recommendation.deadline.status = "timely";
+
+    const {output} = await ideationModule.run(ideationModule.inputSchema.parse({dry_run:true}), ctx);
+
+    expect(output.proposals[0]!.recommendation!.deadline).toMatchObject({
+      status: "late",
+      explanation: expect.stringContaining("2027-03-31"),
+    });
+    expect(output.proposals[0]!.recommendation!.feasibility.required_checks).toContain("Confirm the proposed evidence availability date.");
+  });
+
+  it("keeps the deadline unknown for new work with an unscheduled start", async () => {
+    const {ctx, state, gap, candidate} = setup("new");
+    state.objectives.find(objective => objective.id === gap.objective_id)!.evidence_needed_by = "2027-02-28";
+    candidate.recommendation.deadline.status = "timely";
+    const {output} = await ideationModule.run(ideationModule.inputSchema.parse({dry_run:true}), ctx);
+    expect(output.proposals[0]!.recommendation!.deadline.status).toBe("unknown");
+    expect(output.gap_outcomes[0]!.status).toBe("options");
   });
 
 });

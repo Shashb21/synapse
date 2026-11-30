@@ -1,11 +1,10 @@
-import { TACTIC_STATUSES, TACTIC_TYPES } from "@/lib/iegp/enums";
-
 /**
  * LLM prompts for `inventory_extract` (proposer → critic → reviser → judge).
  *
  * Inventory tactics are studies, analyses, publications, or dissemination activities
  * already described in source materials — not net-new ideation (`origin: ideated`).
  * Every tactic must cite verbatim provenance: `source_file_id`, `block_id`, and `quote`.
+ * Keep the original taxonomy text for historical benchmark compatibility.
  */
 
 export const INVENTORY_PROPOSER_SYSTEM = `You extract tactics already committed or described in pharma Integrated Evidence Generation Plan source material.
@@ -14,8 +13,8 @@ A tactic is a study, analysis, publication, registry entry, or dissemination act
 
 Rules:
 - Every tactic must have origin "inventory" (found in the source — not created for a gap).
-- type must be one of: ${TACTIC_TYPES.join(", ")}.
-- status must be one of: ${TACTIC_STATUSES.join(", ")} and must reflect what the document says.
+- type must be one of: phase3_trial, rwe_study, registry, chart_review, hcru_study, slr, nma, itc, maic, pro_study, patient_survey, cea, budget_impact_model, iis, academic_collaboration, secondary_analysis, subgroup_analysis, long_term_followup, publication, congress_abstract, evidence_dissemination, natural_history_study.
+- status must be one of: completed, ongoing, planned, proposed, cancelled and must reflect what the document says.
 - evidence_question is the decision-relevant question the tactic answers, in one sentence.
 - provenance is one or more verbatim quote spans: source_file_id, block_id, quote (substring of that block's text).
 - Return JSON only:

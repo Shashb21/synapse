@@ -1,7 +1,9 @@
 /** Real-stage experiment proofs use Arrange / Act / Assert and scripted completions. */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { blindEvaluationEvidence } from '@/modules/development/evaluation-evidence';
 import { executionConfigSchema } from '@/modules/development/execution-schema';
-import { executeDevelopmentSection } from '@/modules/development/stage-execution';
+import { validateReviewedReplay } from '@/modules/development/reviewed-replay';
+import { developmentModuleIdentity, developmentOutputIdentity, executeDevelopmentSection } from '@/modules/development/stage-execution';
 import { canonicalParsedJson, sha256 } from '@/modules/development/documents';
 import type { DevelopmentDocument } from '@/modules/development/schema';
 import type { JsonCompletion, RunHandle } from '@/modules/kernel/contracts';
@@ -136,13 +138,51 @@ describe('KAN-202 source-only stage lineage', () => {
     expect(complete).not.toHaveBeenCalled();
   });
   it('refuses invalid extraction quotes, S4 supplied-record citations and S6 scope IDs', async () => {
-    await expect(executeDevelopmentSection({ section: 'gap_extraction', sources: [source], prerequisites: {}, mode: 'single_pass', recorder, complete: async () => ({ gaps: [{ ...gap, source_quote: 'An invented source sentence.' }] }) })).rejects.toMatchObject({ code: 'invalid_citation' });
-    await expect(mapped({ badReference: true })).rejects.toThrow(/references/);
+    await expect(executeDevelopmentSection({ section: 'gap_extraction', sources: [source], prerequisites: {}, mode: 'single_pass', recorder, complete: async () => ({ gaps: [{ ...gap, source_quote: 'An invented source sentence.' }] }) })).resolves.toMatchObject({ generation_status: 'rejected', reason: expect.stringContaining('quote'), candidates: [] });
+    await expect(mapped({ badReference: true })).resolves.toMatchObject({ generation_status: 'rejected', reason: expect.stringContaining('references'), candidates: [] });
     await expect(mapped({ badTactic: true })).rejects.toThrow(/complete/);
     await expect(executeDevelopmentSection({ section: 'partial_splitting', sources: [source], prerequisites: { matching_coverage: await mapped() }, mode: 'single_pass', recorder, complete: scripted('partial_splitting', { badTactic: true }) })).rejects.toThrow(/complete/);
   });
+  it.each([false, true])('retains unresolved S4 citation errors until the row is repaired (repair=%s)', async repair => {
+    const invalid = scripted('matching_coverage', { badReference: true });
+    const valid = scripted('matching_coverage');
+    const complete = vi.fn<JsonCompletion>()
+      .mockImplementationOnce(invalid)
+      .mockResolvedValueOnce({ rows: [] })
+      .mockImplementation(repair ? valid : async () => ({ rows: [] }));
+    const result = await executeDevelopmentSection({ section: 'matching_coverage', sources: [source],
+      prerequisites: await extracted(), mode: 'single_pass', recorder, complete });
+    expect(complete).toHaveBeenCalledTimes(3);
+    expect(result.generation_status).toBe(repair ? 'succeeded' : 'rejected');
+    expect(result.candidates).toHaveLength(repair ? 1 : 0);
+    if (!repair) expect(result.reason).toMatch(/references/);
+  });
+  it('shows the blind split grader all mapped scopes and only the parent gap’s evidence needs', async () => {
+    const mapping = await mapped();
+    const state = mapping.local_state;
+    const parent = state.gaps[0];
+    state.needs[0].comparator = 'usual care';
+    state.needs.push({ ...state.needs[0], id: 'unrelated', comparator: 'NOT_IN_GRADER' });
+    state.tactics.push({ ...state.tactics[0], id: 'additional', name: 'Comparator study', comparator: 'usual care' });
+    const extra = structuredClone(state.coverages[0]);
+    extra.tactic_id = 'additional';
+    extra.dimensions.comparator = { ...extra.dimensions.comparator, value: 'yes', rationale: 'Direct comparison.' };
+    Object.assign(extra, { critic_note: 'NOT_IN_GRADER' });
+    state.coverages.push(extra);
+    mapping.output_id = developmentOutputIdentity(mapping);
+    const output = await executeDevelopmentSection({ section: 'partial_splitting', sources: [source],
+      prerequisites: { matching_coverage: mapping }, mode: 'single_pass', recorder, complete: scripted('partial_splitting') });
+    expect(output.candidates[0].addressed_tactic_ids).not.toContain('additional');
+    const evidence = blindEvaluationEvidence({ section: 'partial_splitting', output, sources: [source], criteria: [], reference_items: [] }, true, false);
+    expect(evidence.subjects).toMatchObject({ split_evidence: [{
+      gap: { id: parent.id }, evidence_needs: [expect.objectContaining({ comparator: 'usual care' })],
+      mapped_tactics: expect.arrayContaining([expect.objectContaining({ id: 'additional', comparator: 'usual care',
+        coverage: expect.objectContaining({ dimensions: expect.objectContaining({ comparator: { value: 'yes', rationale: 'Direct comparison.' } }) }) })]),
+    }] });
+    expect(JSON.stringify(evidence)).not.toContain('NOT_IN_GRADER');
+  });
   it('refuses fabricated supplied-record citations for not_relevant S4 mappings', async () => {
-    await expect(mapped({ coverage: 'not_relevant', badReference: true })).rejects.toThrow(/references/);
+    await expect(mapped({ coverage: 'not_relevant', badReference: true })).resolves.toMatchObject({ generation_status: 'rejected', reason: expect.stringContaining('references'), candidates: [] });
   });
   it.each([
     { label: 'null entry', references: [null] },
@@ -161,7 +201,7 @@ describe('KAN-202 source-only stage lineage', () => {
       const response = await complete(request) as { rows: { mappings: { references: unknown }[] }[] };
       response.rows[0].mappings[0].references = references;
       return response;
-    } })).rejects.toThrow();
+    } })).resolves.toMatchObject({ generation_status: 'rejected', reason: expect.stringContaining('references'), candidates: [] });
   });
   it.each(['empty', 'absent'] as const)('allows not_relevant S4 mappings with %s references', async kind => {
     const complete = scripted('matching_coverage', { coverage: 'not_relevant' });
@@ -288,4 +328,75 @@ it('omits non-relevant S4 assessments from actual S6 mapped-scope facts while pr
   expect(JSON.parse(splitComplete.mock.calls[0][0].user).mapped_tactics).toHaveLength(1);
   expect(result.local_state.coverages).toHaveLength(2);
   expect(mapping.candidates[0]).toMatchObject({ mappings: [{ coverage: 'partial' }, { coverage: 'not_relevant' }] });
+});
+
+describe('reviewed downstream production replay', () => {
+  it.each(['unlocked', 'overall', 'dimension'] as const)('replays matching into a planned expansion with %s coverage and runs splitting when assessed', async lock => {
+    const state = structuredClone((await mapped()).local_state);
+    const gap = state.gaps[0], parent = state.tactics[0], placeholder = state.coverages[0];
+    gap.status = 'validated_partial';
+    gap.human_validated = true;
+    parent.review_status = 'accepted';
+    const expansionId = 'planned-expansion';
+    state.expansions.push({
+      id: expansionId, tactic_id: parent.id, gap_ids: [gap.id], status: 'planned', proposal_id: 'proposal', version: 'v1',
+      history: [], created_at: source.parsed_at, updated_at: source.parsed_at, actor: { name: 'Fixture reviewer', function: 'evidence_lead' },
+      scope: { name: 'Extended follow-up', evidence_question: 'How do outcomes change over time?', population: '', outcomes: '', geography: '',
+        data_cut: '', analysis: '', instrument: '', study_design: '', gap_coverage: '', cost_effort: '', timing: '', feasibility_risks: '',
+        post_hoc: false, prospective_enrolment: false, protocol_amendment: false, start_date: null, evidence_available: null },
+    });
+    Object.assign(placeholder, { id: 'accepted-link', creation_run_id: null, human_adopted: true, expansion_id: expansionId, overall: 'unassessed', assessment_origin: null });
+    placeholder.overall_lock.locked = lock === 'overall';
+    placeholder.dimensions.population.lock.locked = lock === 'dimension';
+    const reviewed = { run_id: 'reviewed', identity: 'reviewed', workspace_id: 'fixture', input: { gap_ids: [gap.id], expansion_ids: [expansionId] }, state };
+    const matching = await executeDevelopmentSection({ section: 'matching_coverage', sources: [source], reviewed, prerequisites: {},
+      recorder, mode: 'single_pass', complete: scripted('matching_coverage') });
+    expect(matching.candidates[0]).toMatchObject({ mappings: [{ expansion_id: expansionId, coverage: 'partial' }] });
+    if (lock === 'unlocked') {
+      expect(matching.local_state.coverages).toMatchObject([{ id: 'accepted-link', creation_run_id: null, human_adopted: true,
+        expansion_id: expansionId, overall: 'partial', assessment_origin: 'ai' }]);
+    } else {
+      expect(matching.local_state.coverages).toEqual([placeholder]);
+    }
+    expect(placeholder.overall).toBe('unassessed');
+    const split = await executeDevelopmentSection({ section: 'partial_splitting', sources: [source], prerequisites: { matching_coverage: matching },
+      recorder, mode: 'single_pass', complete: scripted('partial_splitting') });
+    expect(split.generation_status).toBe(lock === 'unlocked' ? 'succeeded' : 'not_applicable');
+    if (lock === 'unlocked') expect(split.candidates[0].addressed_tactic_ids).toEqual([expansionId]);
+  });
+
+  it.each(['matching_coverage', 'partial_splitting'] as const)('uses approved frozen facts for %s and refuses incompatible snapshots', async section => {
+    const state = structuredClone((await mapped()).local_state);
+    state.gaps[0].status = 'validated_partial';
+    state.gaps[0].human_validated = true;
+    state.tactics[0].review_status = 'accepted';
+    state.coverages[0].human_adopted = true;
+    const document: DevelopmentDocument = { ...source, id: 'imported-file', origin: 'workspace', source_workspace_id: 'owner-space',
+      source_record_id: state.sources[0].id, parsed: { blocks: state.blocks } };
+    document.parsed_sha256 = sha256(canonicalParsedJson(document.parsed));
+    const implementation = developmentModuleIdentity(section);
+    const snapshot = { version: 1, execution: 'routed', run_id: 'frozen-run', workspace_id: 'owner-space',
+      stage: section === 'matching_coverage' ? 'S4' : 'S6', module_id: implementation.id, module_version: implementation.version,
+      input: section === 'matching_coverage' ? { gap_ids: [state.gaps[0].id] } : { gap_id: state.gaps[0].id },
+      examples: [], facts: { state } };
+    const validate = (raw: unknown) => validateReviewedReplay(raw, 'owner-space', section, 'frozen-run', [document]);
+    for (const invalid of [{ ...snapshot, workspace_id: 'foreign' }, { ...snapshot, execution: 'test' },
+      { ...snapshot, examples: ['unavailable example'] },
+      { ...snapshot, facts: { state: { ...state, blocks: [{ ...state.blocks[0], text: 'Different passage.' }] } } },
+      { ...snapshot, facts: { state: { ...state, tactics: [{ ...state.tactics[0], review_status: 'candidate' }] } } }]) {
+      expect(() => validate(invalid)).toThrow();
+    }
+    if (section === 'matching_coverage') {
+      expect(() => validate({ ...snapshot, input: { ...snapshot.input, expansion_ids: ['unknown-child'] } })).toThrow(/eligible/);
+    }
+    const reviewed = validate(snapshot);
+    const generate = scripted(section);
+    const result = await executeDevelopmentSection({ section, sources: [document], reviewed, prerequisites: {},
+      mode: 'single_pass', complete: generate, recorder });
+    expect(result.generation_status).toBe('succeeded');
+    expect(result.candidates.length).toBeGreaterThan(0);
+    expect(result.prerequisite_ids).toEqual({});
+    expect(state.coverages[0].human_adopted).toBe(true);
+    expect(result.local_state.coverages).toContainEqual(state.coverages[0]);
+  });
 });

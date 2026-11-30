@@ -163,7 +163,7 @@ it.each(['gap_extraction', 'tactic_extraction', 'matching_coverage', 'partial_sp
   expect((await getExecution(f.e.id, f.execution.id)).manifest).toEqual(f.execution.manifest);
   expect((await getExecution(f.e.id, f.execution.id)).sections).toEqual(f.execution.sections);
 });
-it.each(['unknown', 'duplicate', 'omitted'] as const)('refuses %s semantic identities without rewriting generation', async kind => {
+it.each(['unknown', 'duplicate'] as const)('refuses %s semantic identities without rewriting generation', async kind => {
   const f = await fixture(), document = await reference(f);
   const evaluation = (await (await create(f, { reference_ids: [document.id], config: { sections: { gap_extraction: { method: 'reference' } } } })).json()).evaluation;
   const match = { output_id: 'candidate:0', reference_id: `${document.id}:expected-1`, reason: 'Matching semantics.' };
@@ -337,4 +337,46 @@ it('keeps redacted reference snapshots current against unchanged raw provenance'
     expect(compareEvaluation(evaluation, { ...selection, references: [{ ...document, parsed_sha256: 'changed' }] }).reasons).toContain('references_changed');
     expect(compareEvaluation(evaluation, { ...selection, references: [{ ...document, review_status: 'provisional' }] }).reasons).toContain('references_changed');
   }
+});
+
+it('freezes only blind source and answer evidence for the evaluator', async () => {
+  const f = await fixture();
+  const evaluation = (await (await create(f)).json()).evaluation;
+  const user = JSON.parse(evaluation.manifest.request.user);
+  expect(Object.keys(user).sort()).toEqual(['criteria', 'output_items', 'reference_items', 'section', 'sources', 'subjects']);
+  expect(user.sources[0]).toEqual({ id: f.source.id, blocks: [{ id: 'b1', text: quote }] });
+  expect(user.output_items[0].answer.statement).toBeTruthy();
+  expect(user.output_items[0].answer).not.toHaveProperty('critic_note');
+  expect(user.output_items[0].answer).not.toHaveProperty('verdict');
+  expect(evaluation.manifest.request.user).not.toContain(f.input.attempt_id);
+});
+
+it('computes unmatched ids from a valid empty set of model matches', async () => {
+  const f = await fixture(), document = await reference(f);
+  const evaluation = (await (await create(f, { reference_ids: [document.id], config: { sections: { gap_extraction: { method: 'reference' } } } })).json()).evaluation;
+  vi.spyOn(xaiGrok, 'complete').mockResolvedValue(JSON.stringify({ criteria: [], matches: [], unmatched_output_ids: [], unmatched_reference_ids: [] }));
+  await progressEvaluation(evaluation.id); await progressEvaluation(evaluation.id);
+  const saved = await getEvaluation(f.e.id, evaluation.id);
+  expect(saved.result?.reference.unmatched_output_ids).toEqual(['candidate:0']);
+  expect(saved.result?.reference.unmatched_reference_ids).toEqual([`${document.id}:expected-1`]);
+});
+
+it.each(['matching_coverage', 'partial_splitting'] as const)('includes the selected child scope and supporting record identities in blind %s evidence', async section => {
+  const { blindEvaluationEvidence } = await import('@/modules/development/evaluation-evidence');
+  const f = await fixture(section), evaluation = (await (await create(f)).json()).evaluation;
+  const state = evaluation.manifest.output.local_state;
+  const parent = state.tactics[0], gap = state.gaps[0];
+  const studyScope = { population: 'Adults with asthma', intervention: 'A fictional therapy',
+    comparator: 'Standard care', outcomes: 'Symptom burden', geography: 'Scotland',
+    data_source: 'A fictional registry', study_design: 'Retrospective cohort' };
+  Object.assign(parent, studyScope, { description: 'DO_NOT_SHOW' });
+  state.expansions = [{ id: 'child', tactic_id: parent.id, gap_ids: [gap.id], status: 'planned',
+    scope: { name: 'Child scope', evidence_question: 'Which patients benefit?', study_design: 'Cohort', critic_note: 'DO_NOT_SHOW' }, history: ['DO_NOT_SHOW'] }];
+  if (section === 'matching_coverage') evaluation.manifest.output.candidates[0].mappings[0].tactic_id = 'child';
+  else evaluation.manifest.output.candidates[0].addressed_tactic_ids = ['child'];
+  const evidence = JSON.parse(JSON.stringify(blindEvaluationEvidence(evaluation.manifest, true, false)));
+  expect(evidence.subjects.tactics).toContainEqual(expect.objectContaining({ id: parent.id, ...studyScope }));
+  expect(evidence.subjects.expansions).toContainEqual(expect.objectContaining({ id: 'child', parent_tactic_id: parent.id, scope: expect.objectContaining({ study_design: 'Cohort' }) }));
+  expect(evidence.subjects.supporting_records).toContainEqual(expect.objectContaining({ entity_type: 'source', entity_id: state.sources[0].id, excerpt: expect.any(String) }));
+  expect(JSON.stringify(evidence)).not.toContain('DO_NOT_SHOW');
 });

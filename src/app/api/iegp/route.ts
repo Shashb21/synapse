@@ -1031,7 +1031,7 @@ async function handleAction(request: Request, prepared?: PreparedAction): Promis
             open_name: body.open_name,
             open_statement: body.open_statement || undefined,
             addressed_tactic_ids: idList(body.tactic_ids, body.tactic_id),
-            open_tactic_ids: idList(body.open_tactic_ids),
+            open_tactic_ids: body.open_tactic_ids === undefined ? undefined : idList(body.open_tactic_ids),
             rationale: body.note || "",
           },
         });

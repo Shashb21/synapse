@@ -102,7 +102,7 @@ const activity: TimelineActivity = {
     function: "", priority_rationale: null, dependency_note: null, counts_toward_addressing: true,
     schedule_rationale: "", schedule_basis: { start: "human", end: "human", readout: null },
     lane_locked: false, depends_locked: false, rationale_locked: false, manual: false,
-    proposed_dependencies: [], rejected_dependencies: [], inputs_key: "", estimate_stale: false,
+    proposed_dependencies: [], rejected_dependencies: [], inputs_key: "", dependency_inputs_key: null, estimate_stale: false,
   },
 };
 const identity = { signed_in: true, actor_name: "Owner", actor_function: "medical_affairs" as const };

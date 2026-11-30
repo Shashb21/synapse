@@ -65,7 +65,7 @@ const estimated = (call: Call, skip: string[] = []) => ({
     .filter((row) => !skip.includes(row.id))
     .map((row) => ({
       id: row.id,
-      start_offset_months: 4,
+      start_date: addMonths(ANCHOR, 4),
       duration_months: 10,
       readout_lag_months: 2,
       rationale: `model timing for ${row.id}`,
@@ -145,7 +145,7 @@ describe("S10 on the model path", () => {
     expect(fresh).toBeTruthy();
     expect(fresh.tactic.start_date).toBeNull();
     unprioritized = fresh;
-    designed = all.find((candidate) => candidate.id !== fresh.id && candidate.tactic.start_date)!;
+    designed = all.find((candidate) => candidate.id !== fresh.id && candidate.tactic.status !== "completed" && candidate.tactic.start_date)!;
 
     // The accepted S9 idea behind `designed` carries its model-proposed timing.
     await db().insert(t.ideationProposals).values({
@@ -202,13 +202,13 @@ describe("S10 on the model path", () => {
     // The designed tactic has its start, duration and lag, so it is not asked about.
     expect(rows.map((row) => row.id)).not.toContain(designed.id);
     expect(rows.find((row) => row.id === fresh.id)!.estimate).toEqual([
-      "start_offset_months",
+      "start_date",
       "duration_months",
       "readout_lag_months",
     ]);
     const seeded = rows.find((row) => row.id !== fresh.id)!;
     expect(seeded.estimate).toContain("duration_months");
-    expect(seeded.estimate).not.toContain("start_offset_months");
+    expect(seeded.estimate).not.toContain("start_date");
 
     const design = output.activities.find((row) => row.id === designed.id)!;
     expect(design.start_date).toBe(designed.tactic.start_date);
@@ -223,7 +223,10 @@ describe("S10 on the model path", () => {
     expect(dated.readout_date).toBe(addMonths(dated.end_date, 2));
     expect(dated.meta.schedule_basis).toEqual({ start: "model", end: "model", readout: "model" });
     expect(dated.meta.schedule_rationale).toBe(`model timing for ${fresh.id}`);
-    expect(output.pending).toHaveLength(0);
+    const historical = candidates.filter(candidate => candidate.tactic.status === "completed" && !candidate.saved && candidate.design.duration_months === undefined);
+    expect(historical.length).toBeGreaterThan(0);
+    expect(output.pending.map(row => row.activity_id).sort()).toEqual(historical.map(candidate => candidate.id).sort());
+    for (const row of output.pending) expect(row.reason).toMatch(/historical dates/i);
   });
 
   it("asks again for an activity the model left undated instead of filling it in", async () => {
@@ -241,6 +244,19 @@ describe("S10 on the model path", () => {
     expect(asked(retry).map((row) => row.id)).toEqual([fresh.id]);
     expect(retry.body.note).toMatch(/left these activities out/);
     expect(output.activities.find((row) => row.id === fresh.id)!.start_date).toBe(addMonths(ANCHOR, 4));
+  });
+
+  it("keeps an explicitly unknown duration pending with the explanation and dates the other activities", async () => {
+    const { ctx } = context(call => {
+      if (call.purpose === "timeline-dependencies") return noDependencies(call);
+      return { activities: estimated(call).activities.map(row => row.id === fresh.id
+        ? { ...row, duration_months: null, rationale: "Recruitment assumptions are missing." } : row) };
+    });
+    const { output } = await timelineModule.run(input(), ctx);
+    expect(output.pending.find(row => row.activity_id === fresh.id)).toMatchObject({
+      missing: ["duration"], reason: expect.stringContaining("Recruitment assumptions are missing."),
+    });
+    expect(output.activities.some(row => row.id === designed.id)).toBe(true);
   });
 
   it("fails the run when the model never dates an activity", async () => {

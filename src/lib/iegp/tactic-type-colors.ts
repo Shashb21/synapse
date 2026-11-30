@@ -27,7 +27,7 @@ export const TACTIC_TYPE_FAMILIES: { label: string; color: string }[] = [
   { label: "Communication", color: FAMILY_COLORS.communication },
 ];
 
-const FAMILY: Record<TacticType, keyof typeof FAMILY_COLORS> = {
+const FAMILY: Partial<Record<TacticType, keyof typeof FAMILY_COLORS>> = {
   phase3_trial: "trial",
   long_term_followup: "trial",
   subgroup_analysis: "trial",

@@ -54,6 +54,7 @@ export async function PrioritizePlace({
   const { blockers } = gapPrioritizationReadiness(state);
   const ready = blockers.length === 0;
   const mayPrioritize = ready && can(session.role, "prioritize");
+  const mayRevalidatePriority = can(session.role, "prioritize");
   const placementByGap = new Map(placements.map((row) => [row.gap_id, row]));
 
   const openGaps = state.gaps.filter(
@@ -228,6 +229,7 @@ export async function PrioritizePlace({
           yAxis={yAxis}
           identity={identity}
           mayPrioritize={mayPrioritize}
+          mayRevalidatePriority={mayRevalidatePriority}
           tacticsUnlocked={state.asset.tactics_unlocked}
         />
       ) : (

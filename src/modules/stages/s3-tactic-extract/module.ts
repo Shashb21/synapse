@@ -1,3 +1,4 @@
+import { TACTIC_TYPE_GUIDE } from "../extraction-taxonomies";
 import { resolveSourceCitation, sourceContextSchema } from "@/lib/ingest/source-citation";
 import { SOURCE_FILES_DDL } from "@/modules/stages/s0-upload/schema";
 import { PARSED_DOCUMENTS_DDL } from "@/modules/stages/s1-parse/schema";
@@ -117,7 +118,8 @@ const TACTIC_CRITIC_CRITERIA = "Keep only source-described tactics whose type, s
 
 const TACTIC_FIELDS = `Each tactic has:
 - name: a short name for the activity.
-- type: exactly one of ${TACTIC_TYPES.join(", ")}.
+- type: use the definitions below, including not_recorded if the activity is evidenced but its design is unclear.
+${TACTIC_TYPE_GUIDE}
 - status: exactly one of ${TACTIC_STATUSES.join(", ")}, reflecting what the document says about it.
 - evidence_question: the question the tactic answers, in one sentence.
 - block_id: the ID of the block containing the full quotation.
@@ -143,6 +145,9 @@ Return JSON only: {"tactics":[{"id":"","withdraw":false,"reason":"","name":"","t
 Set "withdraw": true with a "reason" to withdraw a row; the tactic fields are then ignored.`;
 
 const TACTIC_CRITIC_SYSTEM = `You review tactic candidates extracted from pharma evidence-planning source material before they enter the tactic library of an Integrated Evidence Generation Plan.
+
+Use these type definitions, including not_recorded when a specific design is unsupported.
+${TACTIC_TYPE_GUIDE}
 
 For each candidate, check that:
 - it is a real study, analysis, publication or dissemination activity the source describes, not an evidence gap or a wish;

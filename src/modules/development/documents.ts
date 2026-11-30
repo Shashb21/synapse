@@ -189,6 +189,7 @@ export async function snapshotWorkspaceSource(
         origin: "workspace",
         source_workspace_id: experiment.source_workspace_id,
         source_file_id: fileId,
+        source_record_id: typeof parsed.source_id === "string" ? parsed.source_id : undefined,
         original_owner: String(file.uploaded_by),
         original_created_at: String(file.uploaded_at),
         parsed_at: String(parsed.parsed_at),

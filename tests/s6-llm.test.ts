@@ -10,6 +10,7 @@ import {
   createProposedTactic,
   loadState,
   lockTactic,
+  lockCoverageDimension,
   lockCoverageOverall,
   resetDemoSetup,
   syncComputedGapStatuses,
@@ -105,6 +106,8 @@ async function makePartialGap() {
     actor_name: ACTOR.name,
     actor_function: ACTOR.function,
   });
+  await lockCoverageDimension({ coverage_id: coverage.id, dimension: "comparator", value: "no",
+    rationale: "The chart review has no comparator arm.", actor_name: ACTOR.name, actor_function: ACTOR.function });
   await syncComputedGapStatuses(gapId);
   const gap = (await loadState()).gaps.find((row) => row.id === gapId)!;
   expect(displayedGapStatus(gap)).toBe("validated_partial");
@@ -140,6 +143,23 @@ describe("S6 on the model path", () => {
   });
   const keep = { verdict: "keep", confidence: 80, note: "holds" };
   const accept = { verdict: "accept", confidence: 77, note: "a reviewer can adopt this" };
+
+  it("finishes with an explicit abstention when the proposer cannot separate the evidence", async () => {
+    const { ctx, calls } = context(() => ({ decision: "abstain", rationale: "Population and comparator cannot be separated." }));
+    const result = await partialSplitModule.run(input(), ctx);
+    expect(result.output.proposal).toBeNull();
+    expect(result.summary).toContain("Population and comparator cannot be separated.");
+    expect(calls.map(role)).toEqual(["split-proposer"]);
+  });
+
+  it("refuses an unsupported uncovered dimension and accepts a supported correction", async () => {
+    let attempts = 0;
+    const { ctx } = context(call => role(call) === "split-proposer"
+      ? split({ uncovered_dimensions: [++attempts === 1 ? "outcomes" : "comparator"] })
+      : role(call) === "split-critic" ? keep : accept);
+    const result = await partialSplitModule.run(input(), ctx);
+    expect(result.output.proposal?.uncovered_dimensions).toEqual(["comparator"]);
+  });
 
   it("uses independent child scope IDs and lifecycle in every model prompt", async () => {
     const state = await loadState();
@@ -298,7 +318,7 @@ describe("S6 on the model path", () => {
       ctx,
     );
     expect(calls).toHaveLength(0);
-    expect(output).toMatchObject({ applied: true, proposal: null });
+    expect(output).toMatchObject({ applied: true, proposal: null, mode: "manual" });
     expect(output.edit_id).toBeTruthy();
     const state = await loadState();
     expect(state.gaps.filter((row) => row.parent_gap_id === gapId)).toHaveLength(2);
@@ -326,8 +346,35 @@ describe("S6 on the model path", () => {
     expect(rows[0].outcome).toBe(decision === "reject" ? "rejected" : decision === "edit" ? "edited" : "accepted");
     expect(rows[0].run_id).toBe(recorder.id); expect(rows[0].actor).toEqual(ACTOR); expect(rows[0].capture_key).toBeTruthy();
     if (decision === "edit") expect(rows[0].final).toMatchObject({ open_statement: "A narrower unanswered comparison question." });
-    const parent = (await loadState()).gaps.find((row) => row.id === gapId)!;
-    expect(Boolean(parent.retired)).toBe(decision !== "reject");
+    const after = await loadState();
+    expect(Boolean(after.gaps.find(row => row.id === gapId)?.retired)).toBe(decision !== "reject");
+    if (decision !== "reject") {
+      const history = after.gap_versions.filter(row => row.retired_gap_id === gapId);
+      expect(history).toHaveLength(2);
+      expect(history[0].snapshot).toMatchObject({
+        split_proposal: { run_id: recorder.id, uncovered_dimensions: ["comparator"] },
+      });
+    }
+  });
+
+  it("rolls back the learning example with the reviewed split when publication is cancelled", async () => {
+    const { RunRecorder, openRun, closeRun } = await import("@/modules/kernel/observability");
+    const { withWorkspaceTransaction, sharedDb } = await import("@/lib/iegp/db");
+    const { sql } = await import("drizzle-orm");
+    const recorder = new RunRecorder({ workspace_id: "default", stage: "S6", module_id: partialSplitModule.manifest.id, module_version: partialSplitModule.manifest.version, actor: ACTOR, input: { gap_id: gapId } });
+    await openRun(recorder);
+    const {ctx} = context(call => role(call) === "split-proposer" ? split() : role(call) === "split-critic" ? keep : accept);
+    const result = await partialSplitModule.run(input(), ctx);
+    await closeRun({recorder, status: "ok", output: result.output});
+    const proposal = result.output.proposal!;
+    await expect(withWorkspaceTransaction(async () => {
+      await partialSplitModule.run(partialSplitModule.inputSchema.parse({ gap_id: gapId, apply: {
+        ...proposal, originating_run_id: recorder.id, rationale: "Reviewed both slices.",
+      }}), ctx);
+      throw new Error("Cancelled publication");
+    })).rejects.toThrow("Cancelled publication");
+    expect((await loadState()).gaps.some(gap => gap.parent_gap_id === gapId)).toBe(false);
+    expect(await sharedDb().execute(sql`select id from decision_examples where run_id = ${recorder.id}`)).toHaveLength(0);
   });
 
   it("rejects a saved S6 proposal after relationship changes even with a fresh form token", async () => {

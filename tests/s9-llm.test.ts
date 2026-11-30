@@ -584,14 +584,14 @@ describe("S9 on the model path", () => {
 
   it.each(["candidate decision", "gap outcome"])("includes completed decisions when repairing a missing %s", async (missing) => {
     const gapId = ids[0]!;
-    const conditional = "The deadline can be met if claims access is confirmed by March.";
+    const unknownDeadline = "No precise evidence deadline is recorded.";
     let firstJudgeCall = true;
     const { ctx, calls } = context(call => {
       if (call.purpose === "ideation-proposer") {
         const existing = tactic(gapId, "Conditional claims analysis");
         const late = tactic(gapId, "Late registry");
         return { tactics: [
-          { ...existing, recommendation: { ...existing.recommendation, deadline: { status: "conditional", explanation: conditional } } },
+          { ...existing, recommendation: { ...existing.recommendation, deadline: { status: "unknown", explanation: unknownDeadline } } },
           { ...late, recommendation: { ...late.recommendation, deadline: { status: "late", explanation: "The registry readout is after the deadline." } } },
         ] };
       }
@@ -610,7 +610,7 @@ describe("S9 on the model path", () => {
       const [gap] = judgeGapsOf(call);
       const [answer] = judgeFirst(call, 0).gaps;
       const completed = gap?.completed_candidates?.find(candidate =>
-        candidate.decision.verdict === "accept" && candidate.recommendation.deadline.status === "conditional");
+        candidate.decision.verdict === "accept" && candidate.recommendation.deadline.status === "unknown");
       return { gaps: [{
         ...answer,
         outcome: completed
@@ -631,12 +631,12 @@ describe("S9 on the model path", () => {
     expect(repair?.completed_candidates?.[0]).toMatchObject({
       id: firstGap?.candidates[0]?.id,
       name: "Conditional claims analysis",
-      recommendation: { deadline: { status: "conditional", explanation: conditional } },
+      recommendation: { deadline: { status: "unknown", explanation: unknownDeadline } },
       decision: { verdict: "accept", rank: 1, reason: "judge on Conditional claims analysis" },
     });
     expect(output.proposals.map(row => row.name)).toEqual(["Conditional claims analysis"]);
     expect(output.rejected.map(row => row.name)).toEqual(["Late registry"]);
-    expect(output.gap_outcomes).toEqual([{ gap_id: gapId, status: "options", explanation: conditional }]);
+    expect(output.gap_outcomes).toEqual([{ gap_id: gapId, status: "options", explanation: unknownDeadline }]);
   });
 
   it.each([
@@ -758,7 +758,7 @@ describe("S9 on the model path", () => {
       alternatives_rationale: "Check existing relevant output before adding analysis or commissioning a separate study.",
       feasibility: { status: "conditional", required_checks: ["Confirm output availability and assess recorded coverage against the gap requirements."] },
       coverage_discrepancy: "Potential relevance requires review; existing S4 assessments remain authoritative.",
-      deadline: { status: "unknown", explanation: "Output availability against the evidence deadline needs confirmation." },
+      deadline: { status: "unknown", explanation: "No precise evidence deadline is recorded." },
     };
     const generationInput = { ...input(1), gap_ids: [ids[0]!], dry_run: false };
     const persistedRun = async (noOption: boolean) => {

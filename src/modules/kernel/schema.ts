@@ -174,7 +174,7 @@ export const priorityPlacements = pgTable("priority_placements", {
   gap_id: text("gap_id").primaryKey(),
   run_id: text("run_id"),
   axis_scores: jsonb("axis_scores").notNull(),
-  suggested_band: text("suggested_band").notNull(),
+  suggested_band: text("suggested_band"),
   suggested_rationale: text("suggested_rationale").notNull(),
   suggested_references: jsonb("suggested_references").$type<JudgementReference[]>().notNull().default([]),
   band: text("band"),

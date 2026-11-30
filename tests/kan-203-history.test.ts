@@ -248,6 +248,12 @@ it('exposes authenticated freshness, selected references, receipts and timestamp
     expect(first.execution.sections[0].started_at).toEqual(expect.any(String));
     expect(first.execution.sections[0].finished_at).toEqual(expect.any(String));
     expect(first.execution.calls[0]).toMatchObject({ receipt: { text: 'safe reply', cost_usd: 0.01, llm_call_id: 'trace-call' }, sending_at: expect.any(String), settled_at: expect.any(String) });
+    const selectedControls = (settings_source: string) => `?config=${encodeURIComponent(JSON.stringify({ ...config, settings_source, reviewed_run_ids: {} }))}`;
+    expect((await get(selectedControls('experimental'))).history[section.id].freshness.current).toBe(true);
+    expect((await get(selectedControls('production'))).history[section.id].freshness.reasons).toContain('generation_inputs_changed');
+    vi.stubEnv('XAI_API_KEY', '');
+    expect((await get(selectedControls('experimental'))).history[section.id].freshness.reasons).toContain('generation_inputs_changed');
+    vi.stubEnv('XAI_API_KEY', 'private-provider-key');
     const changedMode = await get(`?config=${encodeURIComponent(JSON.stringify({ mode: 'standard' }))}`);
     expect(changedMode.history[section.id].freshness.reasons).toContain('generation_inputs_changed');
     const changedEvaluator = structuredClone(config); changedEvaluator.evaluator.temperature = 0.7;

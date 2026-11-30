@@ -196,6 +196,16 @@ describe("S3 on the model path", () => {
     expect(commitExtractedRecords).not.toHaveBeenCalled();
   });
 
+  it("retains an evidenced tactic when its design type is not recorded", async () => {
+    const { ctx } = context(call => {
+      if (call.purpose.startsWith("tactic-proposer:")) return { tactics: [good({ type: "not_recorded" })] };
+      if (call.purpose === "tactic-critic") return keepAll(call);
+      return acceptAll(call);
+    });
+    const { output } = await tacticExtractModule.run(input(), ctx);
+    expect(output.accepted[0]).toMatchObject({ type: "not_recorded", source_quote: QUOTE });
+  });
+
   it("throws before doing anything when no LLM is connected", async () => {
     const { ctx, calls } = context(() => ({}), false);
     await expect(tacticExtractModule.run(input(), ctx)).rejects.toBeInstanceOf(NoRouteError);
@@ -601,7 +611,7 @@ describe("S3 on the model path", () => {
       committed.push(...output.committed_tactic_ids);
     }
     const state = await loadState();
-    expect(state.tactics.filter(tactic => committed.includes(tactic.id)).map(tactic => tactic.name))
+    expect(committed.map(id => state.tactics.find(tactic => tactic.id === id)?.name))
       .toEqual(names);
     expect((await run(names)).output.committed_tactic_ids).toEqual([]);
     const recognised = await run(["First described activity", "Second described activity"], committed);
