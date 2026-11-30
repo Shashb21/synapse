@@ -12,8 +12,9 @@ import { listDecisionExamples } from "@/modules/kernel/decision-examples";
 import { db, sharedDb } from "@/modules/kernel/db";
 import { runStage } from "@/modules/kernel/run";
 import { editSourceBlock, sourceBlockMeta, sourceDroppedUnits, sourceStakeholderMeta } from "@/lib/iegp/source-blocks";
-import { listExtractionDocuments } from "@/modules/stages/s1-parse/module";
+import { currentSourceParses, listExtractionDocuments } from "@/modules/stages/s1-parse/module";
 import { parsedDocuments } from "@/modules/stages/s1-parse/schema";
+import { sourceFiles } from "@/modules/stages/s0-upload/schema";
 import { withEvaluationIsolation } from "@/modules/kernel/evaluation-isolation";
 import { resetDemo, resetDemoSetup } from "@/lib/iegp/store";
 
@@ -173,5 +174,75 @@ it("freezes current editor blocks for both extractors without pruning prior-gene
     expect(await staleRows()).toEqual(before);
     expect(await legacyMarker()).toEqual(expect.any(String));
     expect(await placement()).toBe("low");
+  });
+}, 60_000);
+
+it("includes a current persisted parse without a source-file row but excludes an earlier source generation", async () => {
+  const work = await createWorkspace({ name: "Diagnostic source parse selection", owner: "diagnostic-owner" });
+  await runInWorkspace({ workspace_id: work.id, schema: work.schema_name }, async () => {
+    const state = await resetDemo();
+    const source = state.sources.find((row) => row.id === "SRC-INT-MED")!;
+    const otherSource = state.sources.find((row) => row.id !== source.id)!;
+    const blocks = state.blocks.filter((row) => row.source_id === source.id);
+    await db().insert(sourceFiles).values({
+      id: "mismatched-fixture-file",
+      workspace_id: work.id,
+      filename: "mismatched.txt",
+      title: "A file for another source",
+      source_type: "interview",
+      stakeholder_function: "medical_affairs",
+      mime: "text/plain",
+      bytes: 0,
+      checksum: "mismatched",
+      content_base64: "",
+      status: "parsed",
+      uploaded_by: "diagnostic-owner",
+      uploaded_at: source.ingested_at,
+      parsed_at: source.ingested_at,
+      source_id: otherSource.id,
+      note: null,
+    });
+    await db().insert(parsedDocuments).values([
+      {
+        id: "diagnostic-current-document",
+        file_id: "missing-fixture-file",
+        source_id: source.id,
+        parser: "local",
+        parser_version: "test",
+        blocks,
+        quality: {},
+        parsed_at: source.ingested_at,
+        duration_ms: 0,
+      },
+      {
+        id: "diagnostic-prior-document",
+        file_id: "missing-prior-fixture-file",
+        source_id: source.id,
+        parser: "local",
+        parser_version: "test",
+        blocks,
+        quality: {},
+        parsed_at: "2000-01-01",
+        duration_ms: 0,
+      },
+      {
+        id: "diagnostic-mismatched-document",
+        file_id: "mismatched-fixture-file",
+        source_id: source.id,
+        parser: "local",
+        parser_version: "test",
+        blocks,
+        quality: {},
+        parsed_at: source.ingested_at,
+        duration_ms: 0,
+      },
+    ]);
+
+    await expect(currentSourceParses({ document_ids: ["diagnostic-current-document"] }))
+      .resolves.toMatchObject({ headers: [{ id: "diagnostic-current-document", source_id: source.id }] });
+    await expect(currentSourceParses({ document_ids: ["diagnostic-prior-document"] }))
+      .resolves.toMatchObject({ headers: [] });
+    await expect(currentSourceParses({ document_ids: ["diagnostic-mismatched-document"] }))
+      .resolves.toMatchObject({ headers: [] });
   });
 }, 60_000);

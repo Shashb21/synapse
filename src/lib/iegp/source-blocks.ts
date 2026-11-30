@@ -6,7 +6,7 @@ import { db, ensureCurrentSchemaTables, withWorkspaceTransaction } from "./db";
 import * as t from "./schema";
 import { ACTOR_FUNCTIONS, SOURCE_TYPES, type ActorFunction, type SourceType } from "./enums";
 import { appendAudit, persistSourceAndBlocks, loadState, lockAssessmentOwners, invalidateRelationshipAssessments } from "./store";
-import type { IegpState, TacticSuggestion } from "./types";
+import type { GapSuggestionSource, IegpState, TacticSuggestion } from "./types";
 import { lockSourceCitationOwner } from "./source-citations";
 import { tacticCandidates, tacticSourceReferences, tacticSuggestions } from "@/modules/stages/s3-tactic-extract/schema";
 import { tacticPromotionEdit } from "@/modules/stages/s3-tactic-extract/promotions";
@@ -198,7 +198,7 @@ async function quotesFor(source_id: string): Promise<SourceQuote[]> {
     [suggestion, ...(Array.isArray(suggestion.extra_sources) ? suggestion.extra_sources : [])]
       .map((source, index) => ({
         id: suggestion.id, citationKey: `gap-suggestion:${suggestion.id}:${index}`,
-        quote: source.source_quote, block_id: source.block_id ?? null, source_id: source.source_id,
+        quote: source.source_quote, block_id: source.provenance?.block_id ?? source.block_id ?? null, source_id: source.source_id,
       }))
       .filter((source) => source.source_id === source_id),
   );
@@ -564,11 +564,13 @@ async function moveSplitOrMergedCitations(
   // Edits to different sources can share a suggestion. Lock its current row
   // before reading the array, in the same source-first order as decisions.
   const extraCitation = JSON.stringify([{ source_id: sourceId, block_id: original.id }]);
+  const nestedExtraCitation = JSON.stringify([{ source_id: sourceId, provenance: { block_id: original.id } }]);
   const suggestions = await d.select().from(t.gapSuggestions).where(and(
     eq(t.gapSuggestions.status, "pending"),
     or(
       and(eq(t.gapSuggestions.source_id, sourceId), eq(t.gapSuggestions.block_id, original.id)),
       sql`${t.gapSuggestions.extra_sources} @> ${extraCitation}::jsonb`,
+      sql`${t.gapSuggestions.extra_sources} @> ${nestedExtraCitation}::jsonb`,
     ),
   )).orderBy(t.gapSuggestions.id).for("update");
   for (const suggestion of suggestions) {
@@ -578,11 +580,17 @@ async function moveSplitOrMergedCitations(
     const sources = Array.isArray(suggestion.extra_sources) ? suggestion.extra_sources : [];
     let changed = false;
     const extra_sources = sources.map(source => {
-      if (source.source_id !== sourceId || source.block_id !== original.id) return source;
+      const hasBlock = source.block_id === original.id;
+      const hasProvenanceBlock = source.provenance?.block_id === original.id;
+      if (source.source_id !== sourceId || (!hasBlock && !hasProvenanceBlock)) return source;
       const citation = movedCitation(source.source_quote);
       if (!citation) return source;
       changed = true;
-      return { ...source, ...citation };
+      return {
+        ...source,
+        ...(hasBlock ? citation : { source_context: citation.source_context }),
+        ...(hasProvenanceBlock ? { provenance: { ...source.provenance, block_id: citation.block_id } } : {}),
+      };
     });
     if (primary || changed) {
       await d.update(t.gapSuggestions).set({ ...primary, ...(changed ? { extra_sources } : {}) })
@@ -943,9 +951,12 @@ export const reparseSourceBlocks = assessmentSourceEdit(async function reparseSo
       quote: tacticSourceReferences.source_quote,
     }).from(tacticSourceReferences).where(eq(tacticSourceReferences.source_id, args.source_id)));
   const gapCitations = state.gap_suggestions
-    .flatMap(suggestion => [suggestion, ...suggestion.extra_sources])
+    .flatMap<GapSuggestionSource>(suggestion => [suggestion, ...suggestion.extra_sources])
     .filter(citation => citation.source_id === args.source_id)
-    .map(citation => ({ blockId: citation.block_id, quote: citation.source_quote }));
+    .map(citation => ({
+      blockId: citation.provenance?.block_id ?? citation.block_id,
+      quote: citation.source_quote,
+    }));
   const blocksById = new Map(current.map(block => [block.id, block]));
   for (const { blockId, quote } of [...tacticCitations, ...gapCitations]) {
     const block = blockId ? blocksById.get(blockId) : undefined;
