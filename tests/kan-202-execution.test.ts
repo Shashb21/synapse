@@ -24,6 +24,7 @@ import '@/modules';
 import { setRouteConfig } from '@/modules/kernel/routing';
 import { seedHistoricalRoute } from './support/persisted-controls';
 import { activeModule, activateModule } from '@/modules/kernel/registry';
+import * as reviewedReplay from '@/modules/development/reviewed-replay';
 let restoreControls: (() => Promise<void>) | undefined;
 let sourceId = '';
 
@@ -424,11 +425,60 @@ it('freezes the effective production proposer route by default and blocks an unb
   expect(unavailable.status).toBe(409);
   expect(await unavailable.json()).toMatchObject({ code: 'reviewed_replay_unavailable' });
   vi.stubEnv('OPENAI_API_KEY', 'test-only-fake-key');
-  await setRouteConfig({ stage: 'S2', provider_id: 'openai', model: 'gpt-5.1', temperature: 0.15, max_tokens: 4096, fallbacks: [], actor_name: 'test' });
+  await setRouteConfig({ stage: 'S2', provider_id: 'openai', model: 'gpt-5.1', temperature: 0.15, max_tokens: 128000, fallbacks: [], actor_name: 'test' });
   const response = await start(experiment.id, 2, 'gap_extraction');
   expect(response.status).toBe(202);
-  const { manifest } = (await response.json()).execution;
+  const { manifest, id, sections } = (await response.json()).execution;
   expect(manifest.settings_source).toBe('production');
-  expect(manifest.routes.gap_extraction.proposer.actual).toMatchObject({ provider_id: 'openai', model: 'gpt-5.1', params: { temperature: 0.15, max_tokens: 4096 } });
+  expect(manifest.routes.gap_extraction.proposer.actual).toMatchObject({ provider_id: 'openai', model: 'gpt-5.1', params: { temperature: 0.15, max_tokens: 128000 } });
   expect(manifest.prompts.gap_extraction).toEqual({ id: 'v1.0-baseline', instruction: '' });
+  const query = new URLSearchParams({ config: JSON.stringify({ mode: 'single_pass', settings_source: 'production' }) });
+  const historyRequest = () => new Request(`http://localhost/history?${query}`);
+  const listResponse = await GET(historyRequest(), ctx(experiment.id));
+  const detailResponse = await detail(historyRequest(), { params: Promise.resolve({ id: experiment.id, executionId: id }) });
+  for (const history of [listResponse, detailResponse]) {
+    expect(history.status).toBe(200);
+    expect((await history.json()).history[sections[0].id].freshness.current).toBe(true);
+  }
+});
+
+it('reruns splitting from the exact reviewed matching attempt without extraction bindings', async () => {
+  const seed = await draft();
+  const initial = (await (await start(seed.id)).json()).execution;
+  providerScript(initial.id);
+  const seedResult = await finish(seed.id, initial.id);
+  const state = structuredClone(seedResult.sections[2].result!.local_state);
+  state.gaps[0] = { ...state.gaps[0], status: 'validated_partial', human_validated: true };
+  state.tactics[0].review_status = 'accepted';
+  state.coverages[0].human_adopted = true;
+  const freeze = vi.spyOn(reviewedReplay, 'freezeReviewedReplay').mockImplementation(async (_workspace, _section, runId) => ({
+    run_id: runId, workspace_id: 'fixture', identity: runId,
+    input: { gap_ids: [state.gaps[0].id] }, state,
+  }));
+  const runId = 'reviewed-matching';
+  const executionFor = (target: string, reviewedRun: string | null, prerequisites = {}) => POST(request({
+    revision: 2, target, config: { mode: 'single_pass' },
+    reviewed_run_ids: reviewedRun ? { matching_coverage: reviewedRun } : {}, prerequisites,
+  }), ctx(seed.id));
+  const all = await executionFor('all', runId);
+  expect(all.status).toBe(202);
+  const { execution } = await all.json();
+  providerScript(execution.id);
+  const result = await finish(seed.id, execution.id);
+  const matching = result.sections[2];
+  expect(result.sections[3].status).toBe('succeeded');
+  expect(matching.prerequisites).toEqual({});
+  const binding = { matching_coverage: { attempt_id: matching.id, output_id: matching.result!.output_id } };
+  expect((await executionFor('partial_splitting', null, binding)).status).toBe(409);
+  expect((await executionFor('partial_splitting', 'other-matching', binding)).status).toBe(409);
+  const rerun = await executionFor('partial_splitting', runId, binding);
+  expect(rerun.status).toBe(202);
+  const next = (await rerun.json()).execution;
+  expect(freeze).toHaveBeenCalledWith(null, 'matching_coverage', runId, expect.any(Array));
+  expect(Object.keys(next.manifest.prerequisites)).toEqual(['matching_coverage']);
+  expect(next.manifest.reviewed_inputs.matching_coverage.identity).toBe(runId);
+  providerScript(next.id);
+  const final = await finish(seed.id, next.id);
+  expect(final.sections[0].status).toBe('succeeded');
+  expect(final.sections[0].prerequisites).toEqual({ matching_coverage: matching.id });
 });

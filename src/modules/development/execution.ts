@@ -77,8 +77,15 @@ export function sectionFreshness(attempt: SectionAttempt & { manifest: Execution
 /** Validate current transitive prerequisites, preserving exact latest-attempt identity rather than older success. */
 function bindPrerequisites(manifest: ExecutionManifest, input: StartExecutionInput, history: (SectionAttempt & { manifest: ExecutionManifest })[]): void {
   const required = new Set<DevelopmentSection>();
-  const visit = (section: DevelopmentSection) => { for (const dependency of SECTION_DEPENDENCIES[section]) if (!required.has(dependency)) { required.add(dependency); visit(dependency); } };
-  if (input.target !== 'all' && !reviewedInput(manifest, input.target)) visit(input.target);
+  const visit = (section: DevelopmentSection) => {
+    if (reviewedInput(manifest, section)) return;
+    for (const dependency of SECTION_DEPENDENCIES[section]) {
+      if (required.has(dependency)) continue;
+      required.add(dependency);
+      visit(dependency);
+    }
+  };
+  if (input.target !== 'all') visit(input.target);
   if (Object.keys(input.prerequisites).some(section => !required.has(section as DevelopmentSection))) throw new DevelopmentError(409, 'invalid_prerequisite', 'Supply exactly the current direct and transitive prerequisite identities.');
   for (const section of required) {
     const latest = history.find(attempt => attempt.section === section);
@@ -86,11 +93,14 @@ function bindPrerequisites(manifest: ExecutionManifest, input: StartExecutionInp
     if (!latest || latest.status !== 'succeeded' || !latest.result || !expected || expected.attempt_id !== latest.id || expected.output_id !== latest.result.output_id || generationIdentity(latest.manifest, section) !== generationIdentity(manifest, section)) throw new DevelopmentError(409, 'invalid_prerequisite', 'Run the latest successful prerequisites with these source snapshots and generation settings first, then reload their exact identities.');
     manifest.prerequisites[section] = { attempt_id: latest.id, output_id: latest.result.output_id, result: latest.result };
   }
-  for (const section of required) for (const dependency of SECTION_DEPENDENCIES[section]) {
-    const result = manifest.prerequisites[section]!.result;
-    const dependencyBinding = manifest.prerequisites[dependency]!;
-    const attempt = history.find(attempt => attempt.id === manifest.prerequisites[section]!.attempt_id)!;
-    if (result.prerequisite_ids[dependency] !== dependencyBinding.output_id || attempt.prerequisites[dependency] !== dependencyBinding.attempt_id) throw new DevelopmentError(409, 'stale_lineage', 'A newer upstream attempt invalidated this downstream result. Rerun its prerequisites in order.');
+  for (const section of required) {
+    if (reviewedInput(manifest, section)) continue;
+    const binding = manifest.prerequisites[section]!;
+    const attempt = history.find(attempt => attempt.id === binding.attempt_id)!;
+    for (const dependency of SECTION_DEPENDENCIES[section]) {
+      const dependencyBinding = manifest.prerequisites[dependency]!;
+      if (binding.result.prerequisite_ids[dependency] !== dependencyBinding.output_id || attempt.prerequisites[dependency] !== dependencyBinding.attempt_id) throw new DevelopmentError(409, 'stale_lineage', 'A newer upstream attempt invalidated this downstream result. Rerun its prerequisites in order.');
+    }
   }
 }
 /** Capture reference provenance without exposing reference content to generation. */
@@ -177,18 +187,18 @@ export async function startExecution(experimentId: string, raw: StartExecutionIn
   for (const section of sections) await requireSectionAi(section);
   const sources = experiment.documents.filter(document => document.role === 'source');
   if (!sources.length || sources.length > 100 || sources.some(source => source.compatibility !== 'compatible' || hash(source.parsed) !== source.parsed_sha256)) throw new DevelopmentError(422, 'invalid_sources', 'Choose 1–100 unchanged compatible source snapshots before starting.');
-  const reviewed: NonNullable<ExecutionManifest['reviewed_inputs']> = {};
-  for (const [key, runId] of Object.entries(input.reviewed_run_ids ?? {})) {
-    const section = key as ReviewedSection;
-    if (!sections.includes(section)) throw new DevelopmentError(422, 'unexpected_replay', 'Select only reviewed runs for the requested sections.');
-    if (runId) reviewed[section] = await freezeReviewedReplay(experiment.source_workspace_id, section, runId, sources);
-  }
   const included = new Set(sections);
   const includeDependencies = (section: DevelopmentSection) => {
-    if (reviewed[section as ReviewedSection]) return;
+    if (input.reviewed_run_ids?.[section as ReviewedSection]) return;
     for (const dependency of SECTION_DEPENDENCIES[section]) { included.add(dependency); includeDependencies(dependency); }
   };
   sections.forEach(includeDependencies);
+  const reviewed: NonNullable<ExecutionManifest['reviewed_inputs']> = {};
+  for (const [key, runId] of Object.entries(input.reviewed_run_ids ?? {})) {
+    const section = key as ReviewedSection;
+    if (!included.has(section)) throw new DevelopmentError(422, 'unexpected_replay', 'Select only reviewed runs for the requested sections or their prerequisites.');
+    if (runId) reviewed[section] = await freezeReviewedReplay(experiment.source_workspace_id, section, runId, sources);
+  }
   const settingsSource = input.settings_source ?? 'production';
   let settings;
   try { settings = await freezeGenerationSettings(input.config, [...included], settingsSource); }

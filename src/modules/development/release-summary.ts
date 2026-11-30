@@ -144,7 +144,8 @@ export function summarizePairedReleaseEvidence(trials: PairedReleaseEvidence[]):
     const leftRoutes = comparison.left.execution.manifest.routes;
     const rightRoutes = comparison.right.execution.manifest.routes;
     const incompleteProposer = comparison.sections.find(({ section }) =>
-      !validFrozenRoute(leftRoutes?.[section]?.proposer) || !validFrozenRoute(rightRoutes?.[section]?.proposer));
+      !validFrozenRoute(leftRoutes?.[section]?.proposer, comparison.left.execution.manifest.settings_source)
+      || !validFrozenRoute(rightRoutes?.[section]?.proposer, comparison.right.execution.manifest.settings_source));
     if (incompleteProposer) {
       refusalReasons.push(`${trial.trial_id}: ${incompleteProposer.section}: missing or incomplete proposer route snapshot`);
       continue;

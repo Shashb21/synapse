@@ -325,6 +325,40 @@ it('omits non-relevant S4 assessments from actual S6 mapped-scope facts while pr
 });
 
 describe('reviewed downstream production replay', () => {
+  it.each(['unlocked', 'overall', 'dimension'] as const)('replays matching into a planned expansion with %s coverage and runs splitting when assessed', async lock => {
+    const state = structuredClone((await mapped()).local_state);
+    const gap = state.gaps[0], parent = state.tactics[0], placeholder = state.coverages[0];
+    gap.status = 'validated_partial';
+    gap.human_validated = true;
+    parent.review_status = 'accepted';
+    const expansionId = 'planned-expansion';
+    state.expansions.push({
+      id: expansionId, tactic_id: parent.id, gap_ids: [gap.id], status: 'planned', proposal_id: 'proposal', version: 'v1',
+      history: [], created_at: source.parsed_at, updated_at: source.parsed_at, actor: { name: 'Fixture reviewer', function: 'evidence_lead' },
+      scope: { name: 'Extended follow-up', evidence_question: 'How do outcomes change over time?', population: '', outcomes: '', geography: '',
+        data_cut: '', analysis: '', instrument: '', study_design: '', gap_coverage: '', cost_effort: '', timing: '', feasibility_risks: '',
+        post_hoc: false, prospective_enrolment: false, protocol_amendment: false, start_date: null, evidence_available: null },
+    });
+    Object.assign(placeholder, { id: 'accepted-link', creation_run_id: null, human_adopted: true, expansion_id: expansionId, overall: 'unassessed', assessment_origin: null });
+    placeholder.overall_lock.locked = lock === 'overall';
+    placeholder.dimensions.population.lock.locked = lock === 'dimension';
+    const reviewed = { run_id: 'reviewed', identity: 'reviewed', workspace_id: 'fixture', input: { gap_ids: [gap.id], expansion_ids: [expansionId] }, state };
+    const matching = await executeDevelopmentSection({ section: 'matching_coverage', sources: [source], reviewed, prerequisites: {},
+      recorder, mode: 'single_pass', complete: scripted('matching_coverage') });
+    expect(matching.candidates[0]).toMatchObject({ mappings: [{ expansion_id: expansionId, coverage: 'partial' }] });
+    if (lock === 'unlocked') {
+      expect(matching.local_state.coverages).toMatchObject([{ id: 'accepted-link', creation_run_id: null, human_adopted: true,
+        expansion_id: expansionId, overall: 'partial', assessment_origin: 'ai' }]);
+    } else {
+      expect(matching.local_state.coverages).toEqual([placeholder]);
+    }
+    expect(placeholder.overall).toBe('unassessed');
+    const split = await executeDevelopmentSection({ section: 'partial_splitting', sources: [source], prerequisites: { matching_coverage: matching },
+      recorder, mode: 'single_pass', complete: scripted('partial_splitting') });
+    expect(split.generation_status).toBe(lock === 'unlocked' ? 'succeeded' : 'not_applicable');
+    if (lock === 'unlocked') expect(split.candidates[0].addressed_tactic_ids).toEqual([expansionId]);
+  });
+
   it.each(['matching_coverage', 'partial_splitting'] as const)('uses approved frozen facts for %s and refuses incompatible snapshots', async section => {
     const state = structuredClone((await mapped()).local_state);
     state.gaps[0].status = 'validated_partial';
@@ -357,5 +391,6 @@ describe('reviewed downstream production replay', () => {
     expect(result.candidates.length).toBeGreaterThan(0);
     expect(result.prerequisite_ids).toEqual({});
     expect(state.coverages[0].human_adopted).toBe(true);
+    expect(result.local_state.coverages).toContainEqual(state.coverages[0]);
   });
 });

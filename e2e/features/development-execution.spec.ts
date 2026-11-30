@@ -37,17 +37,29 @@ test("history shows frozen routes, unreviewed outputs and stale prerequisites", 
   let saved: Record<string, unknown> | null = null;
   let posts = 0;
   const rerunPayloads: Record<string, unknown>[] = [];
+  const productionRoute = { provider_id: "xai-grok", model: "grok-4", temperature: 0.2, max_tokens: 128000, fallbacks: [] };
+  await page.route("**/api/control", async route => {
+    const response = await route.fetch();
+    const catalog = await response.json();
+    const routes = catalog.routes.map((item: { stage: string }) => item.stage === "S2"
+      ? { ...item, params: { temperature: productionRoute.temperature, max_tokens: productionRoute.max_tokens } }
+      : item);
+    await route.fulfill({ response, json: { ...catalog, routes } });
+  });
   await page.route("**/api/admin/development/*/executions*", async (route) => {
     if (route.request().method() === "POST") {
       posts++;
       const body = route.request().postDataJSON();
+      if (body.settings_source === "production") expect(body.config.stages).toBeUndefined();
       if (posts > 1) { rerunPayloads.push(body); await route.fulfill({ status: 409, json: { error: "The prerequisite changed. Run it again." } }); return; }
-      const routeConfig = body.config.stages.gap_extraction.route;
-      saved = { id: "run-1", experiment_id: "fixture", created_at: "2026-10-30", updated_at: "2026-10-30", generation_status: "succeeded", evaluation_status: "not_requested", error: null, manifest: { revision: body.revision, config: body.config, routes: Object.fromEntries(ids.map((id) => [id, { proposer: { requested: routeConfig, actual: { provider_id: routeConfig.provider_id, model: routeConfig.model, reason: null } } }])) }, sections: ids.map((id, index) => ({ id: `attempt-${index}`, section: id, status: index === 3 ? "not_applicable" : "succeeded", result: { output_id: String(index).repeat(64), output: { accepted: [], rejected: [] }, candidates: [{ statement: `output ${index}` }], reason: index === 3 ? "No eligible partial gaps" : null }, error: null, prerequisites: index === 2 ? { gap_extraction: "attempt-0", tactic_extraction: "attempt-1" } : {} })), calls: [] };
+      const routeConfig = productionRoute;
+      const frozenConfig = { ...body.config, stages: Object.fromEntries(ids.map(id => [id, { route: routeConfig, overrides: {} }])) };
+      saved = { id: "run-1", experiment_id: "fixture", created_at: "2026-10-30", updated_at: "2026-10-30", generation_status: "succeeded", evaluation_status: "not_requested", error: null, manifest: { revision: body.revision, settings_source: "production", config: frozenConfig, routes: Object.fromEntries(ids.map((id) => [id, { proposer: { requested: routeConfig, actual: { provider_id: routeConfig.provider_id, model: routeConfig.model, reason: null } } }])) }, sections: ids.map((id, index) => ({ id: `attempt-${index}`, section: id, status: index === 3 ? "not_applicable" : "succeeded", result: { output_id: String(index).repeat(64), output: { accepted: [], rejected: [] }, candidates: [{ statement: `output ${index}` }], reason: index === 3 ? "No eligible partial gaps" : null }, error: null, prerequisites: index === 2 ? { gap_extraction: "attempt-0", tactic_extraction: "attempt-1" } : {} })), calls: [] };
       await route.fulfill({ status: 202, json: { execution: saved } });
     } else {
       const controls = JSON.parse(new URL(route.request().url()).searchParams.get("config") ?? "{}");
       const current = controls.settings_source === "production";
+      if (current) expect(controls.stages).toBeUndefined();
       const history = Object.fromEntries(ids.map((_, index) => [`attempt-${index}`, {
         freshness: { current, reasons: current ? [] : ["generation_inputs_changed"] }, evaluations: [],
       }]));
@@ -61,6 +73,10 @@ test("history shows frozen routes, unreviewed outputs and stale prerequisites", 
   await page.getByRole("button", { name: "Upload source", exact: true }).click();
   await expect(page.getByText("source.txt", { exact: true })).toBeVisible();
   // Act: run all, inspect history and explicitly rerun a dependent section.
+  await page.getByLabel("Execution mode").selectOption("single_pass");
+  const evaluator = page.locator("details").filter({ has: page.getByText("Legacy evaluator route (legacy history comparisons only)", { exact: true }) });
+  await evaluator.locator("summary").click();
+  await evaluator.getByLabel("Maximum output tokens").fill("4096");
   await page.getByRole("button", { name: "Run all sections" }).focus();
   await page.keyboard.press("Enter");
   const execution = page.getByRole("region", { name: "Execution", exact: true });
@@ -68,6 +84,7 @@ test("history shows frozen routes, unreviewed outputs and stale prerequisites", 
   await expect(execution.getByText("Partial splitting: not_applicable")).toBeVisible();
   await expect(execution.getByText(/Generated output: unreviewed/).first()).toBeVisible();
   await expect(execution.getByText(/proposer: requested/).first()).toBeVisible();
+  await expect(execution.getByText(/max tokens 128000/).first()).toBeVisible();
   await execution.getByRole("button", { name: "Rerun Matching and coverage" }).click();
   await expect(execution.getByRole("alert")).toContainText("prerequisite changed");
   expect(posts).toBe(2);
@@ -84,6 +101,12 @@ test("history shows frozen routes, unreviewed outputs and stale prerequisites", 
   await page.reload();
   await page.getByRole("button", { name: `Open ${name}` }).click();
   await expect(execution.getByText("Partial splitting: not_applicable")).toBeVisible();
+  await expect(page.getByLabel("Execution mode")).toHaveValue("single_pass");
+  await expect(page.getByLabel("Generation settings")).toHaveValue("production");
+  await expect(execution.getByText("Generation freshness: current").first()).toBeVisible();
+  await execution.getByRole("button", { name: "Rerun Matching and coverage" }).click();
+  await expect(execution.getByRole("alert")).toContainText("prerequisite changed");
+  expect(rerunPayloads.at(-1)).toMatchObject({ config: { mode: "single_pass", evaluator: { max_tokens: 4096 } }, settings_source: "production" });
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.screenshot({ path: ".superpowers/sdd/2026-10-30-kan-202/task-3-desktop.png", fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });

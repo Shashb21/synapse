@@ -7,6 +7,7 @@ import { evaluatorReplySchema, sectionEvaluatorSchema } from './evaluation-schem
 import { profileInputSchema, criterionSchema, effectiveCriteria } from './profile-schema';
 import { evaluationOutputItems } from './evaluation-scoring';
 import type { FrozenRoute } from './routes';
+import { ROUTE_LIMITS } from '@/modules/kernel/routing';
 import { gapExtractModule } from '@/modules/stages/s2-gap-extract/module';
 import { tacticExtractModule } from '@/modules/stages/s3-tactic-extract/module';
 import { kgMappingModule } from '@/modules/stages/s4-kg-mapping/module';
@@ -58,13 +59,15 @@ function compareField(value: ComparisonCompatibility, name: string, left: unknow
 function nonempty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
-/** Check that a saved route has complete requested settings and resolved model parameters. */
-export function validFrozenRoute(route: FrozenRoute | null | undefined): boolean {
-  // Requested settings use the existing route schema; actual identity belongs to the saved resolution.
+const productionTokenBudget = z.number().int().min(ROUTE_LIMITS.max_tokens.min).max(ROUTE_LIMITS.max_tokens.max);
+const productionRouteSchema = executionRouteSchema.safeExtend({ max_tokens: productionTokenBudget });
+/** Validate a frozen route using the budget range of the settings that produced it. */
+export function validFrozenRoute(route: FrozenRoute | null | undefined, source?: Execution['manifest']['settings_source']): boolean {
+  const requestedSchema = source === 'production' ? productionRouteSchema : executionRouteSchema;
   return Boolean(route && nonempty(route.requested?.provider_id) && nonempty(route.requested?.model)
-    && completeSnapshot(executionRouteSchema, route.requested) && nonempty(route.actual?.provider_id)
+    && completeSnapshot(requestedSchema, route.requested) && nonempty(route.actual?.provider_id)
     && nonempty(route.actual?.model) && Number.isFinite(route.actual?.params?.temperature)
-    && Number.isFinite(route.actual?.params?.max_tokens)
+    && route.actual?.params?.max_tokens === route.requested.max_tokens
     && (route.actual_temperature === null || Number.isFinite(route.actual_temperature)));
 }
 /** Validate saved settings without allowing input-schema defaults to repair missing evidence. */

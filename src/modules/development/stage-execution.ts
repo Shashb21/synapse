@@ -2,7 +2,8 @@
 import { z } from 'zod';
 import { hasExtractionCitation } from './citations';
 import { buildBlankWorkspace } from '@/lib/iegp/blank';
-import { countingCoverages, unlocked } from '@/lib/iegp/engine';
+import { canAssessExpansionPlaceholder, countingCoverages, unlocked } from '@/lib/iegp/engine';
+import { assessmentBasis } from '@/lib/iegp/requirement-basis';
 import { EVIDENCE_DOMAINS, TACTIC_STATUSES, TACTIC_TYPES } from '@/lib/iegp/enums';
 import { judgementReferenceSchema } from '@/lib/iegp/judgement-references';
 import type { IegpState } from '@/lib/iegp/types';
@@ -229,7 +230,19 @@ export async function executeDevelopmentSection(args: ExecuteDevelopmentSectionI
       const rows = (mode === 'single_pass' ? rawResult.agentic?.unreviewed ?? [] : output.accepted).map(row => mappingTableRowSchema.parse(row));
       // Validate the commit-boundary citation rules even though evaluation never commits.
       developmentMappingCoverages(state, output.rows, args.recorder.id);
-      state.coverages = developmentMappingCoverages(state, rows, args.recorder.id);
+      const assignments = developmentMappingCoverages(state, rows, args.recorder.id);
+      for (const assignment of assignments) {
+        const existing = state.coverages.find(row => row.gap_id === assignment.gap_id && row.tactic_id === assignment.tactic_id && (row.expansion_id ?? null) === assignment.expansion_id);
+        if (!existing) {
+          state.coverages.push(assignment);
+        } else if (assignment.overall !== 'not_relevant' && canAssessExpansionPlaceholder(existing)) {
+          Object.assign(existing, {
+            overall: assignment.overall, overall_rationale: assignment.overall_rationale, dimensions: assignment.dimensions,
+            assessment_origin: assignment.assessment_origin, assessed_basis: assessmentBasis(state, existing),
+            confirmed_requirement_basis: null, review_version: assignment.id, stale: false, needs_review: false,
+          });
+        }
+      }
       candidates = rows;
       if (!rows.length && (output.rejected.length || output.withdrawn.length)) status = 'rejected';
     } else {
