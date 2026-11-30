@@ -294,6 +294,9 @@ describe("S3 on the model path", () => {
     });
     await tacticExtractModule.run(input(), ctx);
     const reviews = calls.filter(call => call.purpose === "tactic-critic");
+    const firstCandidate = (reviews[0]!.body?.candidates as { review_criteria?: string; source_quote: string; source_block?: { text: string } }[])[0]!;
+    expect(firstCandidate.review_criteria).toMatch(/source-described tactics/i);
+    expect(firstCandidate.source_block?.text).toContain(firstCandidate.source_quote);
     expect(idsOf(reviews[1]!, "candidates")).toEqual([idsOf(reviews[0]!, "candidates")[1]]);
     expect(reviews[1]!.body?.candidates).toEqual([expect.objectContaining({ problem: expect.stringMatching(/duplicate/i) })]);
   });

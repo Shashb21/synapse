@@ -112,6 +112,8 @@ type Review = { verdict: Critique["verdict"]; confidence: number; note: string }
 type Decision = Pick<TacticCandidate, "duplicate_of" | "match" | "target_tactic_id" | "shared_scope" | "new_scope" | "expansion" | "separate"> & { verdict: "accept" | "reject"; confidence: number; reason: string };
 
 const REMEDY = "run tactic extraction again or switch the S3 route in /admin/control.";
+const CRITIC_SOURCE_BLOCK_LIMIT = 1_600;
+const TACTIC_CRITIC_CRITERIA = "Keep only source-described tactics whose type, status, evidence question and quote are mutually supported by this source block.";
 
 const TACTIC_FIELDS = `Each tactic has:
 - name: a short name for the activity.
@@ -418,6 +420,7 @@ async function llmReviews(
   args: {
     candidates: TacticCandidate[];
     fieldsFor: (candidate: TacticCandidate) => ReturnType<typeof tacticFields>;
+    sourceEvidenceFor: (candidate: TacticCandidate) => { id: string; heading: string; location: string; text: string } | undefined;
     library: LibraryTactic[];
     hints: string;
     round: number;
@@ -439,6 +442,8 @@ async function llmReviews(
         source: candidate.source_id,
         problem: args.problems.get(candidate.id),
         ...args.fieldsFor(candidate),
+        review_criteria: TACTIC_CRITIC_CRITERIA,
+        source_block: args.sourceEvidenceFor(candidate),
       })),
     }),
     purpose: "tactic-critic",
@@ -624,6 +629,10 @@ export const tacticExtractModule: SynapseModule<TacticExtractInput, TacticExtrac
       ? sections.find(section => section.document.id === candidate.document_id && section.number === candidate.source_section)
       : undefined);
     const documentById = new Map(documents.map((document) => [document.id, document]));
+    const sourceEvidenceFor = (candidate: TacticCandidate) => {
+      const block = candidate.block_id ? documentById.get(candidate.document_id)?.blocks.find(row => row.id === candidate.block_id) : undefined;
+      return block ? { id: block.id, heading: block.heading, location: block.location, text: block.text.slice(0, CRITIC_SOURCE_BLOCK_LIMIT) } : undefined;
+    };
     const sectionsByDocument = new Map(documents.map(document => [document.id, [] as ExtractionSection[]]));
     for (const section of sections) sectionsByDocument.get(section.document.id)!.push(section);
     const ground = (candidate: TacticCandidate): TacticCandidate => {
@@ -706,6 +715,7 @@ export const tacticExtractModule: SynapseModule<TacticExtractInput, TacticExtrac
             llmReviews(ctx, {
               candidates: candidates.filter((candidate) => missing.includes(candidate.id)),
               fieldsFor,
+              sourceEvidenceFor,
               library,
               hints: reviewerHints,
               round,

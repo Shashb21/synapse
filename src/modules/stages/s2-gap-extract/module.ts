@@ -16,6 +16,7 @@ import {
   type Critique,
   type JudgedCandidate,
 } from "@/modules/kernel/agentic";
+import { modelRows } from "@/modules/kernel/model-rows";
 import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
 import { NoRouteError } from "@/modules/llm/provider";
 import type { ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
@@ -423,6 +424,10 @@ async function proposeFromSection(
 
 type Review = { verdict: Critique["verdict"]; confidence: number; note: string; issues?: string[] };
 
+/** Bound individual source evidence so a critic can verify a quote without receiving a whole document. */
+const CRITIC_SOURCE_BLOCK_LIMIT = 1_600;
+const GAP_CRITIC_CRITERIA = "Keep only atomic, decision-relevant evidence gaps that the cited source block supports in the stated domain.";
+
 async function reviewWithModel(
   ctx: ModuleContext,
   args: {
@@ -434,6 +439,7 @@ async function reviewWithModel(
   },
 ): Promise<Map<string, Review>> {
   const byId = new Map(args.candidates.map((candidate) => [candidate.id, candidate]));
+  const problems = new Map<string, string>();
   return completeAll<Review>({
     ids: args.candidates.map((candidate) => candidate.id),
     what: "review",
@@ -453,13 +459,24 @@ async function reviewWithModel(
           candidates: missing.map((id) => {
             const candidate = byId.get(id)!;
             const document = args.documents.get(candidate.document_id);
+            const sourceBlock = candidate.block_id
+              ? document?.blocks.find((block) => block.id === candidate.block_id)
+              : undefined;
             return {
               subject: id,
               source_document: document ? titleOf(document) : candidate.source_id,
+              problem: problems.get(id),
               name: candidate.name,
               statement: candidate.statement,
               domain: candidate.domain,
               source_quote: candidate.source_quote,
+              review_criteria: GAP_CRITIC_CRITERIA,
+              source_block: !sourceBlock ? undefined : {
+                id: sourceBlock.id,
+                heading: sourceBlock.heading,
+                location: sourceBlock.location,
+                text: sourceBlock.text.slice(0, CRITIC_SOURCE_BLOCK_LIMIT),
+              },
             };
           }),
         }),
@@ -468,9 +485,14 @@ async function reviewWithModel(
         critiques?: { subject?: unknown; verdict?: unknown; confidence?: unknown; note?: unknown; issues?: unknown }[];
       } | null;
       const map = new Map<string, Review>();
-      for (const row of payload?.critiques ?? []) {
-        const subject = text(row.subject);
-        if (!missing.includes(subject)) continue;
+      for (const [subject, row] of modelRows({
+        payload,
+        field: "critiques",
+        idField: "subject",
+        ids: missing,
+        problems,
+        report: details => ctx.run.note("answer:invalid", details),
+      })) {
         if (row.verdict !== "keep" && row.verdict !== "revise" && row.verdict !== "drop") continue;
         if (typeof row.confidence !== "number" || !Number.isFinite(row.confidence)) continue;
         const note = text(row.note);

@@ -165,7 +165,7 @@ Return JSON only: {"reviews":[{"gap_id":"","verdict":"keep|revise|drop","confide
 
 const MAPPING_JUDGE_SYSTEM = `You are the final judge of a gap ↔ tactic mapping table for a pharma Integrated Evidence Generation Plan. Accepted rows are written into the workspace as tactic assignments that a human then reviews.
 
-For each row, decide "accept" when its mappings, coverage values, citations and status are defensible from the supplied records, gap and tactic text, or "reject" when they are not. When partial_row is true, review only the supplied fragment; other parts of this gap row are judged separately. Review-only mappings reassess stale coverage; they do not amend the record or determine mapping_status. You see the critic's last review; a row marked revised_after_review changed after that review, so judge the row as it stands. confidence is 0-100 in your verdict. reason is one or two sentences.
+For each row, decide "accept" when its mappings, coverage values, citations and status are defensible from the supplied records, gap and tactic text, or "reject" when they are not. When partial_row is true, review only the supplied fragment; other parts of this gap row are judged separately. Review-only mappings reassess stale coverage; they do not amend the record or determine mapping_status. You see the critic's matched final review. confidence is 0-100 in your verdict. reason is one or two sentences.
 When combined_coverage is true, the row contains all retained ordinary mappings. Judge their combined coverage and status from the evidence supplied. Fragment reviews handle other findings.
 For a complete row: ${ADDRESSED_STATUS_RULE}
 
@@ -776,7 +776,7 @@ async function llmReviews(
 
 async function llmVerdicts(
   shared: Shared,
-  args: ReviewRequest & { revised: Set<string> },
+  args: ReviewRequest,
 ): Promise<Map<string, JudgeVerdict>> {
   const payload = (await shared.ctx.complete({
     role: "internal_judge",
@@ -791,7 +791,6 @@ async function llmVerdicts(
         ...promptRow(row),
         rejected_because: args.retry ? shared.rejections.get(row.gap_id) : undefined,
         last_review: row.review ? { verdict: row.review.verdict, note: row.review.note, mappings: row.review.mappings } : undefined,
-        revised_after_review: args.revised.has(row.gap_id),
       })),
       tactics: promptTactics(args.tactics),
       supporting_records: suppliedJudgementRecords(shared.state, args.rows.map(row => row.gap_id)),
@@ -924,9 +923,8 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
           ...row,
           review: reviewByGap.get(row.gap_id) ?? row.review,
         }));
-        const revised = new Set(critiques.filter((critique) => critique.verdict !== "keep").map((critique) => critique.subject));
         const verdicts = await completeReviews(shared, judgedRows, "judge verdict",
-          request => llmVerdicts(shared, { ...request, revised }),
+          request => llmVerdicts(shared, request),
           parts => parts.find(part => part.verdict === "reject") ?? parts[0]!);
         for (const row of [...judgedRows].sort((a, b) => compareIds(a.gap_id, b.gap_id))) {
           if (verdicts.get(row.gap_id)?.verdict === "reject") continue;
@@ -940,7 +938,7 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
           const combined = await completeAll({
             ids: [row.gap_id], what: "combined mapping judge verdict", describe: describeGap,
             problems: shared.rejections, remedy: REMEDY,
-            ask: (_, attempt) => llmVerdicts(shared, { rows: [coverageRow], tactics: coverage.tactics, partial: false, retry: attempt > 1, revised, combinedCoverage: true }),
+            ask: (_, attempt) => llmVerdicts(shared, { rows: [coverageRow], tactics: coverage.tactics, partial: false, retry: attempt > 1, combinedCoverage: true }),
           });
           verdicts.set(row.gap_id, combined.get(row.gap_id)!);
         }

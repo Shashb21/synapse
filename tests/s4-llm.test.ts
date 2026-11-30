@@ -173,8 +173,8 @@ describe("S4 on the model path", () => {
     expect(output.accepted.map((row) => row.gap_id)).toEqual([a]);
     // The judge sees that the row changed after the critic's last review.
     const judged = calls.find((call) => call.purpose === "mapping-table-judge")!;
-    const judgedA = (judged.body.rows as { gap: { id: string }; revised_after_review: boolean }[]).find((row) => row.gap.id === a)!;
-    expect(judgedA.revised_after_review).toBe(false);
+    const judgedA = (judged.body.rows as { gap: { id: string }; revised_after_review?: boolean }[]).find((row) => row.gap.id === a)!;
+    expect(judgedA.revised_after_review).toBeUndefined();
   });
 
   it("re-asks for a row with an invalid status instead of deriving one", async () => {
@@ -765,25 +765,22 @@ describe("S4 on the model path", () => {
     expect(rowIdsOf(calls.find((call) => call.purpose === "mapping-table-judge")!)).toEqual([a]);
   });
 
-  it("tells the model judge when a row changed after the critic's last review", async () => {
+  it("does not claim a final row changed after its matched critic review", async () => {
     const [a, b] = gapIds as [string, string];
     const [t1] = tacticIds as [string, string];
     let critiques = 0;
     const { ctx, calls } = context((call) => {
       if (call.purpose === "mapping-table-critic") {
         critiques += 1;
-        return reviewsFor(call, (id) => (critiques === 3 && id === b ? "revise" : "keep"));
+        return reviewsFor(call, (id) => (critiques === 1 && id === b ? "revise" : "keep"));
       }
       if (call.purpose === "mapping-table-judge") return verdictsFor(call);
-      return { rows: gapIdsOf(call).map((id) => (critiques === 3 ? mapped(id, t1) : unmapped(id))) };
+      return { rows: gapIdsOf(call).map((id) => (critiques > 0 && id === b ? mapped(id, t1) : unmapped(id))) };
     });
     const { output } = await kgMappingModule.run(input(), ctx);
     const judged = calls.find((call) => call.purpose === "mapping-table-judge")!;
-    const flags = new Map(
-      (judged.body.rows as { gap: { id: string }; revised_after_review: boolean }[]).map((row) => [row.gap.id, row.revised_after_review]),
-    );
-    expect(flags.get(a)).toBe(false);
-    expect(flags.get(b)).toBe(true);
+    expect((judged.body.rows as { revised_after_review?: boolean }[])
+      .every((row) => row.revised_after_review === undefined)).toBe(true);
     expect(output.rows.find((row) => row.gap_id === b)).toMatchObject({ tactic_ids: [t1], mapping_status: "partially_addressed" });
   });
 
