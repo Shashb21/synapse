@@ -208,20 +208,32 @@ export async function extractRawUnits(args: {
   const lower = args.filename.toLowerCase();
   const mime = args.mime || mimeForFilename(args.filename);
   if (lower.endsWith(".pdf") || mime === "application/pdf") {
-    const pdf = await getDocumentProxy(new Uint8Array(args.buffer));
-    const { text } = await extractText(pdf, { mergePages: false });
+    let text: string | string[];
+    try {
+      const pdf = await getDocumentProxy(new Uint8Array(args.buffer));
+      ({ text } = await extractText(pdf, { mergePages: false }));
+    } catch (error) {
+      const detail = error instanceof Error && error.message ? `: ${error.message}` : ".";
+      throw new Error(`${args.filename} could not be read as a text PDF${detail} Upload a text-readable PDF.`);
+    }
     const pages = Array.isArray(text) ? text : [text];
-    const units = pages.flatMap((page, index) =>
-      page
+    const pageUnits = pages.map((page, index) =>
+      String(page ?? "")
         .split(/\n\s*\n/)
         .map((chunk) => chunk.trim())
         .filter(Boolean)
         .map((chunk) => ({ location: { kind: "page" as const, ref: `p.${index + 1}` }, text: chunk })),
     );
+    const warnings = pageUnits.flatMap((units, index) => units.length
+      ? []
+      : [`p.${index + 1} has no extractable text; it may be scanned or image-only and was not included`]);
+    const units = pageUnits.flat();
     if (units.length === 0) {
       throw new Error(`${args.filename} has no extractable text (a scanned PDF needs OCR, which is not available).`);
     }
-    return units;
+    return units.map((unit, index) => index === 0 && warnings.length
+      ? { ...unit, extraction_warnings: warnings }
+      : unit);
   }
   // The local extractors already read PPTX, DOCX, XLSX and text; only their
   // text and location are kept — the headings and kinds they guessed are not.
