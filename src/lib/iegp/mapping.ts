@@ -51,6 +51,7 @@ const DOMAIN_TYPE_AFFINITY: Record<EvidenceDomain, readonly TacticType[]> = {
   health_system_impact: ["hcru_study", "budget_impact_model"],
   biomarkers: ["phase3_trial", "rwe_study", "subgroup_analysis"],
   diagnostic_pathway: ["rwe_study", "registry"],
+  not_recorded: [],
 };
 
 type CueFamily = {

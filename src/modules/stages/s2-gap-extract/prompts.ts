@@ -1,4 +1,4 @@
-import { EVIDENCE_DOMAINS } from "@/lib/iegp/enums";
+import { EVIDENCE_DOMAIN_GUIDE } from "../extraction-taxonomies";
 
 export const GAP_PROPOSER_SYSTEM = `You extract evidence gaps for an Integrated Evidence Generation Plan in pharma.
 
@@ -7,7 +7,8 @@ An evidence gap is a decision-relevant question the available evidence does not 
 Rules:
 - One gap per atomic question. Do not merge two questions into one statement.
 - Quote the source sentence you relied on, verbatim, in source_quote and give the containing block ID in block_id. Every gap needs one; leave out a gap you cannot quote.
-- domain must be one of: ${EVIDENCE_DOMAINS.join(", ")}.
+- Select the domain using these definitions. Preserve evidenced questions with an undetermined domain as not_recorded.
+${EVIDENCE_DOMAIN_GUIDE}
 - name is a short label (max 8 words). statement is one sentence. Both are required.
 - Return JSON only: {"gaps":[{"name":"","statement":"","domain":"","source_quote":"","block_id":""}]}`;
 
@@ -33,8 +34,11 @@ export function gapProposerUser(args: {
 export const GAP_REVISER_SYSTEM = `You are the proposer in a proposer → critic → judge loop for evidence-gap extraction in a pharma Integrated Evidence Generation Plan.
 
 You are given candidate gaps you proposed from one source document. Each carries either a critic objection or a list of problems that make it incomplete or invalid. For each candidate, either:
-- revise it so it answers the objection and is complete: name (short label, max 8 words), statement (one atomic sentence), domain (one of: ${EVIDENCE_DOMAINS.join(", ")}), source_quote (a sentence copied verbatim from the document), and block_id (the ID of the block containing it); or
+- revise it so it answers the objection and is complete: name (short label, max 8 words), statement (one atomic sentence), domain (use the definitions below), source_quote (a sentence copied verbatim from the document), and block_id (the ID of the block containing it); or
 - withdraw it, with a reason, when it cannot be defended (for example it is a tactic, or nothing in the document supports it).
+
+Domain definitions:
+${EVIDENCE_DOMAIN_GUIDE}
 
 A candidate that repeats or overlaps a gap already in the plan is not withdrawn for that: the judge links it to that gap so its source is kept.
 
@@ -45,6 +49,9 @@ Answer every candidate you are given, keeping its id. Do not add new candidates.
 Return JSON only: {"gaps":[{"id":"","withdraw":false,"reason":"","name":"","statement":"","domain":"","source_quote":"","block_id":""}]}`;
 
 export const GAP_CRITIC_SYSTEM = `You are the critic in a proposer → critic → judge loop for evidence-gap extraction.
+
+Use these domain definitions, including not_recorded when a specific domain is unsupported.
+${EVIDENCE_DOMAIN_GUIDE}
 
 For each candidate gap, decide keep / revise / drop:
 - keep: a genuine, atomic, decision-relevant evidence gap, traceable to its quote, in the right domain.

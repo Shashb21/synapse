@@ -78,6 +78,7 @@ import {
   tacticEligibleForMapping,
   unlocked,
   countingCoverages,
+  splitLeftoverScopeIds,
   tacticCountsTowardAddressing,
 } from "./engine";
 
@@ -3308,12 +3309,21 @@ export const modifyGap = atomic(async function modifyGap(args: {
     requireGapEditSnapshot(gap, args.expected_gap);
     const changes = diffFields(gap, { name, statement, domain });
     if (changes.length === 0) throw new TrustedApplicationError("Nothing changed.");
+    const reworded = changes.some(change => change.field === "name" || change.field === "statement");
+    if (reworded && gap.human_validated) {
+      await recordEdit({
+        stage: "S2", entity_type: "gap", entity_id: gap.id, field: "confirmation", action: "edit",
+        before: JSON.stringify({ validated_by: gap.validated_by, validated_at: gap.validated_at, rationale: gap.validation_rationale }),
+        after: "Needs confirming", rationale, actor: { name: args.actor_name, function: args.actor_function },
+      });
+    }
     await db()
       .update(t.gaps)
       .set({
         ...(name !== undefined ? { name } : {}),
         ...(statement !== undefined ? { statement } : {}),
         ...(domain !== undefined ? { domain: domain as EvidenceDomain } : {}),
+        ...(reworded ? { human_validated: false, ...NOT_CONFIRMED } : {}),
         lock: makeLock(args.actor_name, args.actor_function, rationale),
       })
       .where(eq(t.gaps.id, args.gap_id));
@@ -4613,35 +4623,15 @@ async function carryRetiredGapLinks(
   const carried: Record<string, string[]> = {};
   const verb = args.event === "split" ? "split" : "rewritten";
 
-  // Priority: the band was set for the old question, so it moves as a draft to validate again.
-  const [placement] = rowsOf(await transaction.execute(sql`SELECT * FROM priority_placements WHERE gap_id = ${fromId}`));
-  if (placement) {
-    const [taken] = open ? rowsOf(await transaction.execute(sql`SELECT gap_id FROM priority_placements WHERE gap_id = ${open}`)) : [];
-    if (open && !taken) {
-      const was = placement.band ? `${String(placement.band)}${placement.validated ? ", validated" : ""}` : "no band";
-      await transaction.execute(sql`UPDATE priority_placements
-        SET gap_id = ${open}, validated = false, human_band = false, at = ${at},
-            rationale = ${`Carried from ${fromId} when it was ${verb} (was ${was}${placement.rationale ? `: ${String(placement.rationale)}` : ""}). Validate the band again for the new wording.`}
-        WHERE gap_id = ${fromId}`);
-      carried.priority = [open];
-    } else {
-      await transaction.execute(sql`DELETE FROM priority_placements WHERE gap_id = ${fromId}`);
-      carried.priority = [];
-    }
-  }
-
-  // Ideas follow the open question; with none left, pending ideas are closed with the reason.
-  const ideas = rowsOf(await transaction.execute(sql`SELECT id, status FROM ideation_proposals WHERE gap_id = ${fromId}`));
+  // The scored question has retired. Keep the entire placement in its version history.
+  const [placement] = rowsOf(await transaction.execute(sql`DELETE FROM priority_placements WHERE gap_id = ${fromId} RETURNING *`));
+  const ideas = rowsOf(await transaction.execute(sql`SELECT id FROM ideation_proposals WHERE gap_id = ${fromId}`));
   if (ideas.length > 0) {
-    if (open) {
-      await transaction.execute(sql`UPDATE ideation_proposals SET gap_id = ${open} WHERE gap_id = ${fromId}`);
-    } else {
-      await transaction.execute(sql`UPDATE ideation_proposals
-        SET status = 'rejected', decided_by = ${args.actor_name}, decided_at = ${at},
-            decision_rationale = ${`Superseded: ${fromId} was ${verb} as Addressed, so no open question is left for this idea.`}
-        WHERE gap_id = ${fromId} AND status = 'proposed'`);
-    }
-    carried.ideas = ideas.map((row) => String(row.id));
+    await transaction.execute(sql`UPDATE ideation_proposals
+      SET status = 'rejected', decided_by = ${args.actor_name}, decided_at = ${at},
+          decision_rationale = ${`Superseded: ${fromId} was ${verb}. Review ideas against the successor question.`}
+      WHERE gap_id = ${fromId} AND status = 'proposed'`);
+    carried.historical_ideas = ideas.map(row => String(row.id));
   }
 
   // Breakout groups, related gaps and rejected mappings belong to every successor.
@@ -4895,6 +4885,7 @@ async function splitPartialGapChange(args: {
   parent_gap_id: string;
   expected_resolution?: string;
   expected_proposal_resolution?: string;
+  split_proposal?: GapVersionSnapshot["split_proposal"];
   addressed_name: string;
   addressed_statement?: string;
   open_name: string;
@@ -4941,7 +4932,12 @@ async function splitPartialGapChange(args: {
     }
     const addressedScopes = addressedTacticIds.map(id => splitEvidenceScope(state, parent.id, id, true));
     const addressedSet = new Set(addressedTacticIds);
-    const leftoverScopes = uniqueIds(args.open_tactic_ids).filter(id => !addressedSet.has(id))
+    const rejectedParents = new Set(state.mapping_suggestions.filter(m => m.gap_id === parent.id && m.status === "rejected" && m.lock.locked).map(m => m.tactic_id));
+    const leftoverIds = uniqueIds(args.open_tactic_ids ?? splitLeftoverScopeIds(state, parent.id, addressedTacticIds));
+    if ([...leftoverIds, ...addressedTacticIds].some(id => rejectedParents.has(id))) {
+      throw new TrustedApplicationError("A reviewer rejected this tactic mapping. Resolve the rejection before adding the tactic to a split.");
+    }
+    const leftoverScopes = leftoverIds.filter(id => !addressedSet.has(id))
       .map(id => splitEvidenceScope(state, parent.id, id, false));
     const addressedId = await createGap({
       name: addressed_name,
@@ -4973,9 +4969,9 @@ async function splitPartialGapChange(args: {
     for (const selected of leftoverScopes) {
       await inheritSplitScope(selected, parent.id, openId, args, transaction);
       await transaction.insert(t.coverages).values({id: newId("COV"), gap_id: openId, tactic_id: selected.tactic_id,
-        expansion_id: selected.expansion_id, dimensions: selected.source?.dimensions ?? emptyDimensions(),
+        expansion_id: selected.expansion_id, dimensions: emptyDimensions(),
         human_adopted: true, overall: "unassessed", overall_rationale: "Split: scope mapped to the open leftover; overall not assessed.",
-        overall_lock: unlocked(), stale: false, needs_review: false});
+        overall_lock: unlocked(), stale: false, needs_review: true});
     }
     await syncComputedGapStatuses(addressedId, undefined, transaction);
     await transaction
@@ -4995,6 +4991,7 @@ async function splitPartialGapChange(args: {
       actor_name: args.actor_name,
       actor_function: args.actor_function,
     });
+    if (args.split_proposal) carried.split_proposal = args.split_proposal;
     await ensurePriorityResidual(openId, args.actor_name, args.actor_function, transaction);
     await insertGapVersion({
       live_gap_id: addressedId,

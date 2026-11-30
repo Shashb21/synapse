@@ -131,6 +131,16 @@ export function tacticCountsTowardAddressing(tactic: TacticAddressingStatus): bo
   return isPublishedLiterature(tactic);
 }
 
+/** Active mapped scopes eligible to follow an open slice without overriding a rejected mapping. */
+export function splitLeftoverScopeIds(state: IegpState, gapId: string, addressedIds: string[]): string[] {
+  const rejected = new Set(state.mapping_suggestions.filter(row => row.gap_id === gapId && row.status === "rejected" && row.lock.locked).map(row => row.tactic_id));
+  const all = state.coverages.filter(row => row.gap_id === gapId
+    && state.tactics.some(tactic => tactic.id === row.tactic_id && tactic.review_status === "accepted")
+    && (row.expansion_id ? state.expansions.some(child => child.id === row.expansion_id && child.tactic_id === row.tactic_id && child.gap_ids.includes(gapId) && child.status !== "cancelled") : !rejected.has(row.tactic_id)))
+    .map(row => row.expansion_id ?? row.tactic_id);
+  return [...new Set(all)].filter(id => !addressedIds.includes(id)).sort();
+}
+
 /** An accepted expansion can receive its first assessment while every review lock is open. */
 export function canAssessExpansionPlaceholder(coverage: GapTacticCoverage): boolean {
   return Boolean(coverage.expansion_id) && coverage.overall === "unassessed" && !coverage.overall_lock.locked

@@ -243,6 +243,75 @@ describe("KAN-85: dependencies are proposals a person reviews", () => {
     expect(plan.snapshot.fingerprint_code).toBe(fingerprintCode(planFingerprint(model.activities)));
   });
 
+  it("keeps a stale model estimate marked stale when only dependencies are rebuilt", async () => {
+    const [, b] = ids as [string, string];
+    const { row, meta } = await rowMeta(b);
+    const staleInputsKey = "[\"inputs before the tactic changed\"]";
+    await db()
+      .update(t.timelineActivities)
+      .set({
+        meta: {
+          ...meta,
+          inputs_key: staleInputsKey,
+          schedule_basis: { start: "model", end: "model", readout: null },
+        },
+      })
+      .where(eq(t.timelineActivities.id, row.id));
+
+    const { loadState } = await import("@/lib/iegp/store");
+    const overrides = (await db().select().from(t.timelineActivities)).map((activity) => ({
+      id: activity.id,
+      start_date: activity.start_date,
+      end_date: activity.end_date,
+      readout_date: activity.readout_date,
+      lane: activity.lane,
+      depends_on: (activity.depends_on as string[]) ?? [],
+      meta: activity.meta as never,
+    }));
+
+    const rebuilt = buildTimeline({
+      state: await loadState(),
+      placements: [],
+      overrides,
+      // The model answered a dependency question, but did not supply a date estimate.
+      dependencies: new Map([[b, { upstream: [] }]]),
+      anchor: ANCHOR,
+    });
+    const activity = rebuilt.activities.find((candidate) => candidate.id === b)!;
+
+    expect(activity.meta.estimate_stale).toBe(true);
+    expect(activity.meta.inputs_key).toBe(staleInputsKey);
+  });
+
+  it.each(["human", "model"] as const)("refreshes dependencies once after an AI-off rebuild with saved %s dates", async source => {
+    const [a] = ids as [string];
+    const {meta} = await rowMeta(a);
+    await db().update(t.timelineActivities).set({ meta: {
+      ...meta,
+      inputs_key: "[\"previous inputs\"]",
+      dependency_inputs_key: "[\"previous inputs\"]",
+      depends_locked: false,
+      schedule_basis: {start: source, end: source, readout: null},
+    } }).where(eq(t.timelineActivities.id, a));
+    const savedStub = process.env.SYNAPSE_TEST_STUB_LLM;
+    delete process.env.SYNAPSE_TEST_STUB_LLM;
+    try {
+      const aiOff = context(() => { throw new Error("AI-off rebuild called the model"); }, false);
+      await timelineModule.run(input(), aiOff.ctx);
+      const aiOn = context(call => ({activities: answerFor(call).map(id => ({id, depends_on: []}))}));
+      await timelineModule.run(input(), aiOn.ctx);
+      expect(aiOn.calls.flatMap(answerFor)).toContain(a);
+
+      aiOn.calls.length = 0;
+      await timelineModule.run(input(), aiOn.ctx);
+      expect(aiOn.calls.flatMap(answerFor)).not.toContain(a);
+      expect((await timelineModel(ANCHOR)).activities.find(activity => activity.id === a)!.meta.estimate_stale).toBe(source === "model");
+    } finally {
+      if (savedStub === undefined) delete process.env.SYNAPSE_TEST_STUB_LLM;
+      else process.env.SYNAPSE_TEST_STUB_LLM = savedStub;
+    }
+  });
+
   it("a date a person edits is no longer an estimate", async () => {
     const [, b] = ids as [string, string];
     const { row, meta } = await rowMeta(b);
@@ -259,6 +328,203 @@ describe("KAN-85: dependencies are proposals a person reviews", () => {
 });
 
 describe("KAN-85: inclusion, objective and outputs", () => {
+  it("does not treat a dependency answer as a refreshed model estimate", () => {
+    const state = buildSeed();
+    const tactic = state.tactics.find((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    )!;
+    const staleInputsKey = "[\"inputs before the tactic changed\"]";
+    const model = buildTimeline({
+      state,
+      placements: [],
+      overrides: [
+        {
+          id: `ACT-${tactic.id}`,
+          start_date: "2026-02-01",
+          end_date: "2026-08-01",
+          readout_date: null,
+          lane: "unprioritized",
+          depends_on: [],
+          meta: {
+            inputs_key: staleInputsKey,
+            schedule_basis: { start: "model", end: "model", readout: null },
+          },
+        },
+      ],
+      // Rebuilding only this activity's dependency proposal does not produce a date estimate.
+      dependencies: new Map([[`ACT-${tactic.id}`, { upstream: [] }]]),
+      anchor: ANCHOR,
+    });
+    const activity = model.activities.find((candidate) => candidate.tactic_id === tactic.id)!;
+
+    expect(activity.meta.estimate_stale).toBe(true);
+    expect(activity.meta.inputs_key).toBe(staleInputsKey);
+  });
+
+  it("does not forecast dates for completed tactics without historical dates", () => {
+    const state = buildSeed();
+    const tactic = state.tactics.find((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    )!;
+    tactic.status = "completed";
+    tactic.start_date = "2025-01-01";
+    tactic.evidence_available = "2025-07-01";
+
+    const model = buildTimeline({
+      state,
+      placements: [],
+      designs: new Map([[tactic.id, { duration_months: 6, readout_lag_months: 1 }]]),
+      // Supplying an estimate simulates a caller attempting to schedule every tactic.
+      estimates: new Map([
+        [
+          `ACT-${tactic.id}`,
+          { start_offset_months: 1, duration_months: 6, readout_lag_months: 1, rationale: "Would be a forecast." },
+        ],
+      ]),
+      anchor: ANCHOR,
+    });
+
+    expect(model.activities.some((activity) => activity.tactic_id === tactic.id)).toBe(false);
+    expect(model.pending.find((activity) => activity.tactic_id === tactic.id)).toMatchObject({
+      meta: { inclusion: "completed" },
+      missing: ["duration"],
+    });
+  });
+
+  it("keeps a fully specified schedule pending when its end exceeds the supported calendar", () => {
+    const state = buildSeed();
+    const tactic = state.tactics.find((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    )!;
+    tactic.start_date = "9999-12-01";
+
+    const model = buildTimeline({
+      state,
+      placements: [],
+      designs: new Map([[tactic.id, { duration_months: 1, readout_lag_months: 0 }]]),
+      anchor: ANCHOR,
+    });
+
+    expect(model.activities.some((activity) => activity.tactic_id === tactic.id)).toBe(false);
+    expect(model.pending.find((activity) => activity.tactic_id === tactic.id)).toMatchObject({
+      missing: ["duration"],
+      reason: expect.stringMatching(/supported calendar range/i),
+    });
+  });
+
+  it("places a design whose S9 duration and readout lag include fractional months", () => {
+    const state = buildSeed();
+    const tactic = state.tactics.find((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    )!;
+    tactic.start_date = "2026-01-01";
+    tactic.evidence_available = null;
+
+    const model = buildTimeline({
+      state,
+      placements: [],
+      designs: new Map([[tactic.id, { duration_months: 1.5, readout_lag_months: 0.5 }]]),
+      anchor: ANCHOR,
+    });
+
+    expect(model.pending.some((activity) => activity.tactic_id === tactic.id)).toBe(false);
+    expect(model.activities.find((activity) => activity.tactic_id === tactic.id)).toMatchObject({
+      end_date: "2026-02-15",
+      readout_date: "2026-03-01",
+    });
+  });
+
+  it("keeps a model schedule pending when a dependency shift exceeds the supported calendar", () => {
+    const state = buildSeed();
+    const [upstream, dependent] = state.tactics.filter((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    );
+    expect(upstream).toBeDefined();
+    expect(dependent).toBeDefined();
+    upstream!.start_date = "9999-11-01";
+    upstream!.evidence_available = "9999-12-01";
+    dependent!.start_date = null;
+    dependent!.evidence_available = null;
+
+    const model = buildTimeline({
+      state,
+      placements: [],
+      designs: new Map([
+        [upstream!.id, { duration_months: 1, readout_lag_months: 0 }],
+        [dependent!.id, { duration_months: 1, readout_lag_months: 0 }],
+      ]),
+      estimates: new Map([
+        [`ACT-${dependent!.id}`, { start_offset_months: 1, duration_months: 1, readout_lag_months: 0, rationale: "Scheduled after the upstream readout." }],
+      ]),
+      dependencies: new Map([
+        [`ACT-${dependent!.id}`, { upstream: [{ id: `ACT-${upstream!.id}`, reason: "Uses its evidence." }] }],
+      ]),
+      anchor: "9999-10-01",
+    });
+
+    expect(model.activities.some((activity) => activity.tactic_id === dependent!.id)).toBe(false);
+    expect(model.pending.find((activity) => activity.tactic_id === dependent!.id)).toMatchObject({
+      missing: ["start"],
+      reason: expect.stringMatching(/supported calendar range/i),
+    });
+  });
+
+  it("reports a saved dependency when its upstream schedule overflows during placement", () => {
+    const state = buildSeed();
+    const [upstream, overflowed, downstream] = state.tactics.filter((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    );
+    expect(upstream).toBeDefined();
+    expect(overflowed).toBeDefined();
+    expect(downstream).toBeDefined();
+    upstream!.start_date = "9999-11-01";
+    upstream!.evidence_available = "9999-12-01";
+    overflowed!.start_date = null;
+    overflowed!.evidence_available = null;
+
+    const model = buildTimeline({
+      state,
+      placements: [],
+      overrides: [
+        {
+          id: `ACT-${downstream!.id}`,
+          start_date: "9999-12-01",
+          end_date: "9999-12-02",
+          readout_date: null,
+          lane: "unprioritized",
+          depends_on: [`ACT-${overflowed!.id}`],
+          meta: { depends_locked: true },
+        },
+      ],
+      designs: new Map([
+        [upstream!.id, { duration_months: 1, readout_lag_months: 0 }],
+        [overflowed!.id, { duration_months: 1, readout_lag_months: 0 }],
+      ]),
+      estimates: new Map([
+        [`ACT-${overflowed!.id}`, { start_offset_months: 1, duration_months: 1, readout_lag_months: 0, rationale: "Scheduled after the upstream readout." }],
+      ]),
+      dependencies: new Map([
+        [`ACT-${overflowed!.id}`, { upstream: [{ id: `ACT-${upstream!.id}`, reason: "Uses its evidence." }] }],
+      ]),
+      anchor: "9999-10-01",
+    });
+
+    expect(model.pending.some((activity) => activity.tactic_id === overflowed!.id)).toBe(true);
+    expect(model.activities.find((activity) => activity.tactic_id === downstream!.id)).toMatchObject({
+      depends_on: [`ACT-${overflowed!.id}`],
+      start_date: "9999-12-01",
+      end_date: "9999-12-02",
+    });
+    expect(model.problems).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        kind: "dangling",
+        activity_id: `ACT-${downstream!.id}`,
+        upstream_id: `ACT-${overflowed!.id}`,
+        message: expect.stringContaining(downstream!.name),
+      }),
+    ]));
+  });
+
   it("classifies completed as historical, proposed as not yet in the plan, and lists cancelled ones", () => {
     expect(inclusionOf("completed")).toBe("completed");
     expect(inclusionOf("proposed")).toBe("proposed");

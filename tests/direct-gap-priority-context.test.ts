@@ -86,6 +86,9 @@ describe("audited direct gap edits", () => {
     expect(result.status).toBe(200);
     const after = await placements();
     expect(after.find(row => row.gap_id === gap.id)).toMatchObject({ validated: false, needs_review: true, band: "high", axis_scores: { decision_impact: 80, time_pressure: 70 }, rationale: "Retain original judgement" });
+    const review = after.find(row => row.gap_id === gap.id)!;
+    expect((await post({ action: "validate_band", gap_id: gap.id, band: "high", expected_version: review.version, reason: "Reconfirm priority after reviewing the revised evidence request" }, true)).status).toBe(200);
+    expect((await placements()).find(row => row.gap_id === gap.id)).toMatchObject({ validated: true, needs_review: false, band: "high" });
     expect(ideationBandOrder(after).has(gap.id)).toBe(false);
     for (const id of ids.slice(1)) expect(after.find(row => row.gap_id === id)).toEqual(before.find(row => row.gap_id === id));
     const record = (await scoped(() => gapRecord(gap.id)))!;
@@ -365,6 +368,8 @@ describe("audited direct gap edits", () => {
     expect([200, 400]).toContain(confirmation.status);
     const latest = (await placements()).find(row => row.gap_id === gap.id)!;
     expect(latest).toMatchObject({ validated: false, needs_review: true });
+    expect((await scoped(loadState)).gaps.find(row => row.id === gap.id)?.human_validated).toBe(false);
+    expect((await post({ action: "validate_gap", gap_id: gap.id, note: "Confirm the revised evidence assessment" })).status).toBe(200);
     expect((await post({ action: "validate_band", gap_id: gap.id, band: "high", reason: "Reconfirmed for the revised statement", expected_version: latest.version }, true)).status).toBe(200);
     expect(ideationBandOrder(await placements()).has(gap.id)).toBe(true);
     const id = await scoped(() => createGap({ ...auditActor, statement: "Unplaced gap", objective_id: ctx.objectives[0]!.id }));

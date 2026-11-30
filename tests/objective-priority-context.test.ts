@@ -247,6 +247,7 @@ describe("objective dates and shared priority review", () => {
     expect(response.status, await response.text()).toBe(200);
     expect((await placements()).find(row => row.gap_id === ids[0])).toMatchObject({
       band: before.band, axis_scores: before.axis_scores, rationale: before.rationale,
+      suggested_rationale: "Test stub: no model was called.", run_id: expect.any(String),
       validated: false, needs_review: true, review_reason: "Committee remit changed", review_event_id: before.review_event_id,
     });
   });

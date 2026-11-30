@@ -1,6 +1,8 @@
+import type { IegpState } from "@/lib/iegp/types";
 import { gaps, sources } from "@/lib/iegp/schema";
 import { eq, sql } from "drizzle-orm";
 import { db } from "@/modules/kernel/db";
+import { priorityPlacements } from "@/modules/kernel/schema";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import "@/modules";
 import { wipePlatform } from "@/modules/kernel/db";
@@ -219,6 +221,39 @@ describe("S8 on the model path", () => {
     }
   });
 
+  it("retains explicit unknown scores without manufacturing a band in the database", async () => {
+    const gapId = ids[0]!;
+    const { ctx, calls } = context(call => call.purpose === "priority-critic"
+      ? reviewed(reviewIdsOf(call))
+      : { gaps: [{ gap_id: gapId, scores: { [X]: 80, effort_cost: null }, rationale: "The submission depends on this gap. No budget or resource estimate is recorded." }] });
+    const { output } = await prioritizationModule.run({ ...input(), gap_ids: [gapId], y_axis: "effort_cost", dry_run: false }, ctx);
+    expect(output.placements[0]).toMatchObject({ axis_scores: { [X]: 80 }, suggested_band: null, score: null });
+    const saved = (await listPlacements()).find(row => row.gap_id === gapId)!;
+    expect(saved).toMatchObject({ suggested_band: null, band: null, validated: false });
+    expect(saved.axis_scores).not.toHaveProperty("effort_cost");
+    for (const call of calls) {
+      expect(call.body.axes).toContainEqual(expect.objectContaining({ id: "effort_cost", higher_is_priority: false }));
+    }
+  });
+
+  it("replaces stale model-only working scores with current evidence", async () => {
+    const gapId = ids[0]!;
+    const previous = context(call => call.purpose === "priority-critic"
+      ? reviewed(reviewIdsOf(call)) : scored([gapId], {[X]: 80, [Y]: 80}));
+    const request = {...input(), gap_ids: [gapId], dry_run: false};
+    await prioritizationModule.run(request, previous.ctx);
+    await db().update(priorityPlacements).set({needs_review: true}).where(eq(priorityPlacements.gap_id, gapId));
+    const refreshed = context(call => call.purpose === "priority-critic"
+      ? reviewed(reviewIdsOf(call))
+      : {gaps: [{gap_id: gapId, scores: {[X]: null, [Y]: 20}, rationale: "Impact evidence is missing."}]});
+
+    await prioritizationModule.run(request, refreshed.ctx);
+
+    const saved = (await listPlacements()).find(row => row.gap_id === gapId)!;
+    expect(saved).toMatchObject({suggested_band: null, band: null, needs_review: true});
+    expect(saved.axis_scores).toEqual({[Y]: 20});
+  });
+
   it("carries only supplied record references and the reasoning they support", async () => {
     const [supportedGapId, unsupportedGapId] = ids;
     const { ctx, calls } = context((call) => {
@@ -282,6 +317,41 @@ describe("S8 on the model path", () => {
     );
     await expect(prioritizationModule.run(input(), ctx)).rejects.toThrow(/did not return a complete review/);
   });
+  it("bounds each scorer and reviewer request while retaining every gap and the 49/50 cutoff", async () => {
+    const facts = await prioritizationModule.freeze!(input());
+    const state = facts.state as IegpState;
+    const template = state.gaps.find(gap => gap.id === ids[0])!;
+    state.gaps = Array.from({ length: 21 }, (_, index) => ({
+      ...template, id: `fictional-gap-${index}`, statement: "Fictional gap evidence. ".repeat(180),
+    }));
+    const { ctx, calls } = context(call => {
+      if (call.purpose === "priority-critic") return reviewed(reviewIdsOf(call));
+      return { gaps: gapIdsOf(call).map((gap_id) => ({
+        gap_id, scores: { [X]: gap_id === "fictional-gap-0" ? 49 : 50, [Y]: 50 }, rationale: "Fixture.",
+      })) };
+    });
+    ctx.replay = { evaluation: true, input: input(), facts, examples: [], module_id: prioritizationModule.manifest.id, module_version: prioritizationModule.manifest.version, prompt_version: "fixture" };
+    const { output } = await prioritizationModule.run({ ...input(), gap_ids: state.gaps.map(gap => gap.id) }, ctx);
+    expect(output.placements.map(row => row.gap_id)).toEqual(state.gaps.map(gap => gap.id));
+    expect(output.placements.slice(0, 2).map(row => row.suggested_band)).toEqual(["medium", "high"]);
+    for (const purpose of ["priority-suggester", "priority-critic"]) {
+      const requests = calls.filter(call => call.purpose === purpose);
+      expect(requests.length).toBeGreaterThan(1);
+      for (const call of requests) expect(Buffer.byteLength(JSON.stringify(call.body))).toBeLessThanOrEqual(48_000);
+    }
+  });
+
+  it("identifies a gap that cannot fit a single model request before calling its provider", async () => {
+    const facts = await prioritizationModule.freeze!(input());
+    const state = facts.state as IegpState;
+    const gap = state.gaps.find(row => row.id === ids[0])!;
+    gap.statement = "Fictional context. ".repeat(3_000);
+    const { ctx, calls } = context(() => ({}));
+    ctx.replay = { evaluation: true, input: input(), facts, examples: [], module_id: prioritizationModule.manifest.id, module_version: prioritizationModule.manifest.version, prompt_version: "fixture" };
+    await expect(prioritizationModule.run({ ...input(), gap_ids: [gap.id] }, ctx)).rejects.toThrow(gap.id);
+    expect(calls).toHaveLength(0);
+  });
+
   it("retains supplied source context when reserving a gap for replay", async () => {
     const facts = await prioritizationModule.freeze!(input());
     const reserved = await prioritizationModule.evals!.reserveGold!(facts, [ids[0]!]);

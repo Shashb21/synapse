@@ -453,10 +453,10 @@ describe("timeline build", () => {
     at: "2026-01-01T00:00:00.000Z",
   });
 
-  /** Every candidate estimated in full, so the layout is exercised on supplied values only. */
+  /** Every forecastable candidate is estimated in full, so the layout is exercised on supplied values only. */
   const estimateAll = (state: ReturnType<typeof buildSeed>, placements: ReturnType<typeof validated>[]) =>
     new Map(
-      timelineCandidates({ state, placements }).map((candidate) => [
+      timelineCandidates({ state, placements }).filter((candidate) => candidate.tactic.status !== "completed").map((candidate) => [
         candidate.id,
         { start_offset_months: 2, duration_months: 6, readout_lag_months: 1, rationale: "estimated" },
       ]),
@@ -476,8 +476,10 @@ describe("timeline build", () => {
       estimates: estimateAll(state, []),
       anchor: "2026-01-01",
     });
-    expect(model.pending).toHaveLength(0);
-    expect(model.activities.length).toBe(bare.pending.length);
+    const historicalPending = bare.pending.filter((row) =>
+      state.tactics.find((tactic) => tactic.id === row.tactic_id)?.status === "completed");
+    expect(model.pending).toEqual(historicalPending);
+    expect(model.activities.length).toBe(bare.pending.length - historicalPending.length);
     for (const activity of model.activities) {
       const tactic = state.tactics.find((row) => row.id === activity.tactic_id)!;
       expect(activity.start_date).toBe(tactic.start_date ?? "2026-03-01");

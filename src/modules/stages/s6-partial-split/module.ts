@@ -1,3 +1,5 @@
+import { inWorkspaceTransaction } from "@/lib/iegp/db";
+import { computeLesson } from "@/modules/kernel/decision-examples";
 import { commitStageMutation } from "@/modules/kernel/stage-publication";
 import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
 import { gapResolutionVersion } from "@/lib/iegp/relationship-version";
@@ -13,7 +15,7 @@ import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
 import { NoRouteError } from "@/modules/llm/provider";
 import type { ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
 import { loadState, splitPartialGap } from "@/lib/iegp/store";
-import { displayedGapStatus, countingCoverages } from "@/lib/iegp/engine";
+import { displayedGapStatus, countingCoverages, splitLeftoverScopeIds } from "@/lib/iegp/engine";
 import type { IegpState } from "@/lib/iegp/types";
 import { COVERAGE_DIMENSIONS } from "@/lib/iegp/enums";
 
@@ -30,7 +32,7 @@ const inputSchema = z.object({
       open_statement: z.string().optional(),
       /** Exact scope IDs from mapped_tactics, including child IDs. */
       addressed_tactic_ids: z.array(z.string()).default([]),
-      open_tactic_ids: z.array(z.string()).default([]),
+      open_tactic_ids: z.array(z.string()).optional(),
       rationale: z.string().min(3),
     })
     .optional(),
@@ -44,13 +46,14 @@ const proposalSchema = z.object({
   addressed_tactic_ids: z.array(z.string()),
   open_name: z.string(),
   open_statement: z.string(),
+  open_tactic_ids: z.array(z.string()).optional(),
   uncovered_dimensions: z.array(z.string()),
   confidence: z.number(),
   rationale: z.array(z.string()),
 });
 
 const outputSchema = z.object({
-  mode: z.enum(["llm", "deterministic"]),
+  mode: z.enum(["llm", "deterministic", "manual"]),
   proposal: proposalSchema.nullable(),
   applied: z.boolean(),
   edit_id: z.string().nullable(),
@@ -70,7 +73,8 @@ const SPLIT_PROPOSER_SYSTEM = `You split a partially addressed evidence gap from
 You are given the parent gap, the evidence needs behind it, and every tactic mapped to it with its pressure-test coverage verdict (overall and per dimension, with rationales; human_locked marks a verdict a person confirmed). Each mapped id identifies either parent tactic scope or an expansion scope; preserve that exact id in addressed_tactic_ids. parent_tactic_id is navigation/provenance only. Expansion status and added question are independent of the parent. Only scopes with counts_toward_addressing true can close part of a gap.
 
 - The addressed child is the slice the mapped tactics genuinely close. addressed_tactic_ids lists the tactics that close it, chosen only from tactics with counts_toward_addressing true; name at least one.
-- The open child is the leftover question that no mapped tactic answers. uncovered_dimensions lists the coverage dimensions (from coverage_dimensions) the leftover is about; name at least one.
+- If the evidence cannot support two distinct slices, return {"decision":"abstain","rationale":"why the evidence cannot be split"}.
+- The open child is the leftover question that no mapped tactic answers. uncovered_dimensions lists the coverage dimensions (from supported_uncovered_dimensions) the leftover is about; name at least one.
 - Names are short gap titles; statements are one full sentence each. Neither child may restate the parent verbatim, and the two children must not overlap.
 - confidence is 0–100 that this split is right. rationale says, in one or two sentences, which coverage evidence drove the split.
 
@@ -113,8 +117,12 @@ function stringList(value: unknown): string[] | null {
  * dimension the gap does not allow, is left out so the caller asks again;
  * nothing is filled in on the model's behalf.
  */
-function parseProposal(raw: unknown, gapId: string, countingIds: Set<string>): Proposal | null {
+function parseProposal(raw: unknown, gapId: string, countingIds: Set<string>, supportedDimensions: readonly string[]): Proposal | { abstention: string } | null {
   const row = (raw ?? {}) as Record<string, unknown>;
+  if (row.decision === "abstain") {
+    const reason = nonEmpty(row.rationale);
+    return reason ? { abstention: reason } : null;
+  }
   const addressed_name = nonEmpty(row.addressed_name);
   const addressed_statement = nonEmpty(row.addressed_statement);
   const open_name = nonEmpty(row.open_name);
@@ -126,8 +134,7 @@ function parseProposal(raw: unknown, gapId: string, countingIds: Set<string>): P
   if (!addressed_name || !addressed_statement || !open_name || !open_statement || !rationale) return null;
   if (confidence === null || !tactics || !dimensions) return null;
   if (tactics.length === 0 || tactics.some((id) => !countingIds.has(id))) return null;
-  const allowed: readonly string[] = COVERAGE_DIMENSIONS;
-  if (dimensions.length === 0 || dimensions.some((dimension) => !allowed.includes(dimension))) return null;
+  if (dimensions.length === 0 || dimensions.some((dimension) => !supportedDimensions.includes(dimension))) return null;
   return {
     parent_gap_id: gapId,
     addressed_name,
@@ -177,8 +184,13 @@ export function partialSplitEvidence(state: IegpState, gap: IegpState["gaps"][nu
   const coverages = state.coverages.filter((row) => row.gap_id === gap.id);
   const tacticById = new Map(state.tactics.map((tactic) => [tactic.id, tactic]));
   const expansions = state.expansions ?? [];
-  const countingIds = new Set(countingCoverages(coverages, state.tactics, expansions)
-    .map(coverage => coverage.expansion_id ?? coverage.tactic_id));
+  const counting = countingCoverages(coverages, state.tactics, expansions);
+  const countingIds = new Set(counting.map(coverage => coverage.expansion_id ?? coverage.tactic_id));
+  const currentCoverage = counting.filter(row => !row.stale);
+  const supportedDimensions = COVERAGE_DIMENSIONS.filter(dimension => {
+    const values = currentCoverage.map(row => row.dimensions[dimension]?.value);
+    return values.some(value => value === "no" || value === "partial") && !values.includes("yes");
+  });
   const needIds = new Set(
     state.need_gap_links.filter((link) => link.gap_id === gap.id).map((link) => link.need_id),
   );
@@ -235,6 +247,7 @@ export function partialSplitEvidence(state: IegpState, gap: IegpState["gaps"][nu
       ];
     }),
     coverage_dimensions: COVERAGE_DIMENSIONS,
+    supported_uncovered_dimensions: supportedDimensions,
   };
 }
 
@@ -242,7 +255,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
   manifest: {
     id: "s6-partial-split.pcj",
     stage: "S6",
-    version: "2.1.0",
+    version: "2.2.0",
     title: "Partial split proposal",
     summary:
       "A model proposes the addressed slice and the open leftover for a partially addressed gap, a model critic challenges it over three exchanges and a model judge decides whether it is shown; applies only what the user validates. Proposing needs a connected LLM.",
@@ -262,6 +275,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
     const gap = state.gaps.find((row) => row.id === input.gap_id);
     if (!gap) throw new Error(`Unknown gap ${input.gap_id}`);
     const facts = partialSplitEvidence(state, gap);
+    const supportedDimensions = facts.supported_uncovered_dimensions;
     const countingIds = new Set(facts.mapped_tactics.filter(tactic => tactic.counts_toward_addressing).map(tactic => tactic.id));
     if (countingIds.size === 0) {
       throw new Error(
@@ -272,6 +286,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
     // The kernel hands similar past reviewer decisions (worked examples, KAN-79) to the proposer; the critic and judge see them too.
     let reviewerHints = "";
     let judgement: Judgement | null = null;
+    let abstention: string | null = null;
 
     /** One model answer for this gap, asked again while it is incomplete or invalid. */
     const askOne = async <T,>(args: {
@@ -320,7 +335,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
           previous: previous ? promptProposal(previous) : undefined,
           objection,
         },
-        parse: (raw) => parseProposal(raw, gap.id, countingIds),
+        parse: (raw) => parseProposal(raw, gap.id, countingIds, supportedDimensions),
       });
 
     const outcome = await runAgenticCycle<Proposal>(ctx, "S6", {
@@ -353,10 +368,15 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
           reviewerHints = hints;
           const critique = critiques.find((item) => item.subject === gap.id);
           let current = previous[0];
-          if (!current) {
-            current = await propose(round);
-          } else if (critique && critique.verdict !== "keep") {
-            current = await propose(round, current, critique.note);
+          if (abstention) return [];
+          if (!current || (critique && critique.verdict !== "keep")) {
+            const answer = await propose(round, current, critique?.note);
+            if ("abstention" in answer) {
+              abstention = answer.abstention;
+              ctx.run.note("split:abstained", { reason: abstention });
+              return [];
+            }
+            current = answer;
           }
           // The kernel's judge cannot call a model, so the model judge rules on the
           // final revision here and the judge below only reports its ruling.
@@ -425,7 +445,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
 
     if (ctx.execution_policy === "single_pass") return {
       output: { mode: outcome.mode, proposal: null, applied: false, edit_id: null },
-      agentic: outcome, summary: `Unreviewed split proposal for ${gap.id}`, evals: outcome.metrics,
+      agentic: outcome, summary: abstention ? `No split proposed for ${gap.id}: ${abstention}` : `Unreviewed split proposal for ${gap.id}`, evals: outcome.metrics,
     };
 
     // Only a split the model judge accepted is shown. A rejected split is never
@@ -433,7 +453,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
     const accepted = outcome.judged.find((item) => item.verdict === "accept");
     const rejected = outcome.rejected[0];
     const proposal = accepted
-      ? { ...accepted.candidate, expected_resolution: gapResolutionVersion(state, gap.id), rationale: [...accepted.candidate.rationale, `Judge: ${accepted.note}`] }
+      ? { ...accepted.candidate, open_tactic_ids: splitLeftoverScopeIds(state, gap.id, accepted.candidate.addressed_tactic_ids), expected_resolution: gapResolutionVersion(state, gap.id), rationale: [...accepted.candidate.rationale, `Judge: ${accepted.note}`] }
       : null;
 
     return {
@@ -441,6 +461,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
       output: { mode: outcome.mode, proposal, applied: false, edit_id: null },
       summary: proposal
         ? `Proposed a split for ${gap.id}`
+        : abstention ? `No split proposed for ${gap.id}: ${abstention}`
         : `No split proposed for ${gap.id}: the model judge rejected it${
             rejected ? ` — "${rejected.note}"` : ""
           }. Fill the split in yourself or run S6 again.`,
@@ -458,7 +479,7 @@ async function applySplit(
   const edit = await decidePartialSplit({ gap_id: gapId, apply, originating_run_id: apply.originating_run_id, decision: "accept", actor: ctx.actor, workspace_id: ctx.workspace_id }, ctx);
   return {
     output: {
-      mode: isTestStub() ? "deterministic" : "llm",
+      mode: "manual",
       proposal: null,
       applied: true,
       edit_id: edit.edit_id,
@@ -504,7 +525,7 @@ export async function decidePartialSplit(args: {
     open_name: apply.open_name.trim(),
     open_statement: apply.open_statement?.trim() || apply.open_name.trim(),
     addressed_tactic_ids: [...new Set(apply.addressed_tactic_ids)].sort(),
-    open_tactic_ids: [...new Set(apply.open_tactic_ids)].sort(),
+    open_tactic_ids: [...new Set(apply.open_tactic_ids ?? splitLeftoverScopeIds(state, gap.id, apply.addressed_tactic_ids))].sort(),
   } : null;
   const proposedFields = original ? {
     addressed_name: original.addressed_name.trim(),
@@ -512,7 +533,7 @@ export async function decidePartialSplit(args: {
     open_name: original.open_name.trim(),
     open_statement: original.open_statement.trim(),
     addressed_tactic_ids: [...new Set(original.addressed_tactic_ids)].sort(),
-    open_tactic_ids: [],
+    open_tactic_ids: original.open_tactic_ids ?? [],
   } : null;
   const edited = original && JSON.stringify(proposedFields) !== JSON.stringify(final);
   const suppliedRationale = (args.rationale ?? apply?.rationale ?? "").trim();
@@ -523,7 +544,10 @@ export async function decidePartialSplit(args: {
       await splitPartialGap({
         parent_gap_id: gap.id,
         expected_resolution: apply.expected_resolution,
-        ...(original ? { expected_proposal_resolution: original.expected_resolution ?? "" } : {}),
+        ...(original && args.originating_run_id ? {
+          expected_proposal_resolution: original.expected_resolution ?? "",
+          split_proposal: { run_id: args.originating_run_id, uncovered_dimensions: original.uncovered_dimensions },
+        } : {}),
         addressed_name: apply.addressed_name,
         addressed_statement: apply.addressed_statement,
         open_name: apply.open_name,
@@ -536,10 +560,18 @@ export async function decidePartialSplit(args: {
       });
     }
     const saved = await recordEdit({ workspace_id, stage: "S6", entity_type: "gap", entity_id: gap.id, field: "split", action: args.decision === "reject" ? "reject" : "split", before: original ? JSON.stringify(original) : gap.statement, after: args.decision === "reject" ? null : JSON.stringify(final), rationale, actor: args.actor });
+    const exampleId = original ? await captureResidualDecision({
+      workspace_id, run_id: args.originating_run_id, capture_key: saved.id, actor: args.actor, parent_gap_id: gap.id,
+      proposed: original, final: args.decision === "reject" ? null : final,
+      decision: args.decision === "reject" ? "reject" : edited ? "edit" : "accept", rationale,
+    }) : null;
     markWritten();
-    return saved;
+    return { id: saved.id, exampleId };
   });
-  if (original) await captureResidualDecision({ workspace_id, run_id: args.originating_run_id, capture_key: edit.id, actor: args.actor, parent_gap_id: gap.id, proposed: original, final: args.decision === "reject" ? null : final, decision: args.decision === "reject" ? "reject" : edited ? "edit" : "accept", rationale });
+  // An enclosing transaction can still roll back. Its committed examples are processed by the pending-lesson worker.
+  if (edit.exampleId && !inWorkspaceTransaction()) {
+    void computeLesson(edit.exampleId).catch(error => console.error("[learning] lesson failed", edit.exampleId, error));
+  }
   return { edit_id: edit.id };
 }
 

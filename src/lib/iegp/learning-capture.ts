@@ -200,13 +200,13 @@ export function captureResidualDecision(args: Origin & {
   rationale: string;
   workspace_id?: string;
 }) {
-  return safely(() => recordDecisionExample({
+  return recordDecisionExample({
     ...origin(args), require_originating_run: true, workspace_id: args.workspace_id, stage: "S6", kind: "residual_split",
     subject_id: args.parent_gap_id, ai_input: { parent_gap_id: args.parent_gap_id },
     ai_output: typeof args.proposed === "string" ? { statement: args.proposed } : args.proposed,
     outcome: args.decision === "reject" ? "rejected" : args.decision === "edit" || (typeof args.proposed === "string" && !same(args.proposed, typeof args.final === "string" ? args.final : null)) ? "edited" : "accepted",
     final: args.final == null ? null : typeof args.final === "string" ? { statement: args.final } : args.final, rationale: args.rationale,
-  }));
+  }, { transactional: true });
 }
 
 /** Source overlap review keeps original model options separate from the final human decision. */

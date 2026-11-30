@@ -14,6 +14,7 @@ import { NoRouteError } from "@/modules/llm/provider";
 import { recordEdit } from "@/modules/kernel/edit-records";
 import type { Actor, ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
 import { displayedGapStatus, gapPrioritizationReadiness, isLiveGap } from "@/lib/iegp/engine";
+import { isTacticDate } from "@/lib/iegp/tactic-dates";
 import { enteredAssetDetails } from "@/lib/iegp/asset";
 import { prioritizationContextFromState } from "@/lib/iegp/planning-context";
 import { gaps } from "@/lib/iegp/schema";
@@ -79,8 +80,8 @@ const placementSchema = z.object({
   gap_id: z.string(),
   gap_name: z.string(),
   axis_scores: z.record(z.string(), z.number()),
-  score: z.number(),
-  suggested_band: z.enum(["high", "medium", "low", "defer"]),
+  score: z.number().nullable(),
+  suggested_band: z.enum(["high", "medium", "low", "defer"]).nullable(),
   rationale: z.string(),
   references: z.array(judgementReferenceSchema),
   support_status: z.enum(["supported", "unsupported"]),
@@ -104,7 +105,7 @@ Score each given axis from 0 to 100 for each gap, where 0 is the axis's "low" en
 
 When a gap carries a previous placement and a critic objection, answer the objection: move the scores it names, or keep them and say why in the rationale.
 
-Score every gap you are given on every axis you are given.
+Answer every axis. Use null when the evidence cannot distinguish a score, and explain the missing evidence in the rationale. Use the supplied days to deadline for time pressure and avoid inferring a date.
 
 Cite only records in each gap's supplied references, using their exact entity_type and entity_id. Each reference needs a reason explaining which claim in your rationale it supports. If no supplied record supports your reasoning, return an empty references array. Never generate decision dates or evidence deadlines.
 
@@ -116,7 +117,7 @@ For each gap, judge whether each axis score is defensible given the gap statemen
 
 verdict is "keep" when the placement is defensible and "revise" when any score should move. A gap is never dropped. confidence is 0–100 that the placement is right. note names the axis, the direction it should move and why; for "keep" say briefly why it holds.
 
-Review every gap you are given. Check that supporting_references cite supplied references and explain claims in the rationale; confidence alone is not supporting evidence.
+Keep null when evidence is insufficient for an axis. Review every gap you are given. Check that supporting_references cite supplied references and explain claims in the rationale; confidence alone is not supporting evidence.
 
 Return JSON only: {"reviews":[{"gap_id":"","verdict":"keep","confidence":0,"note":""}]}`;
 
@@ -155,46 +156,104 @@ function promptContext(args: {
     asset: enteredAssetDetails(args.asset),
     setting: args.setting || "All treatment settings",
     context: args.context,
+    scoring_guidance: "Strategic importance uses a separate 1–5 setup scale. It informs the rationale. A feasibility score needs explicit capability evidence. If it is missing, return null.",
     axes: args.axes.map((axis) => ({
       id: axis.id,
       label: axis.label,
       description: axis.description,
       low: axis.low_label,
       high: axis.high_label,
+      higher_is_priority: axis.higher_is_priority !== false,
+      anchors: {
+        "0": axis.low_label,
+        "50": `Material evidence for both ${axis.low_label} and ${axis.high_label}; explain the trade-off.`,
+        "100": axis.high_label,
+      },
     })),
   };
+}
+
+// These are transport budgets for the scorer and reviewer, independent of band cutoffs.
+// Limit both input size (UTF-8 bytes) and expected output rows on small-context routes.
+const PRIORITY_PROMPT_BYTES = 48_000;
+const GAPS_PER_PRIORITY_CALL = 8;
+const REFERENCE_EXCERPT_CHARS = 2_000;
+
+type PriorityAnswer = {
+  gap_id?: string; scores?: Record<string, unknown>; rationale?: string; references?: unknown;
+  verdict?: string; confidence?: unknown; note?: string;
+};
+
+async function priorityAnswers<T extends { id: string } | { gap_id: string }>(
+  ctx: ModuleContext,
+  args: {
+    rows: T[];
+    header: Record<string, unknown>;
+    field: "gaps" | "placements";
+    reply: "gaps" | "reviews";
+    purpose: string;
+    system: string;
+  },
+): Promise<PriorityAnswer[]> {
+  const { rows, header, field, system } = args;
+  const encode = (batch: T[]) => JSON.stringify({ ...header, [field]: batch });
+  const overhead = Buffer.byteLength(system) + Buffer.byteLength(encode([]));
+  const idOf = (row: T) => "id" in row ? row.id : row.gap_id;
+  const answers: PriorityAnswer[] = [];
+  let batch: T[] = [];
+  let size = overhead;
+  async function send() {
+    const requested = new Set(batch.map(idOf));
+    const payload = await ctx.complete({ system, user: encode(batch), purpose: args.purpose }) as Record<string, unknown>;
+    const result = payload?.[args.reply];
+    if (Array.isArray(result)) {
+      answers.push(...result.filter((row): row is PriorityAnswer => requested.has(row?.gap_id)));
+    }
+  }
+  for (const row of rows) {
+    const bytes = Buffer.byteLength(JSON.stringify(row));
+    if (overhead + bytes > PRIORITY_PROMPT_BYTES) {
+      throw new TrustedApplicationError(`Priority context for ${idOf(row)} exceeds the model request budget. Shorten its evidence or plan context, or place this gap manually.`);
+    }
+    if (batch.length && (batch.length === GAPS_PER_PRIORITY_CALL || size + bytes + 1 > PRIORITY_PROMPT_BYTES)) {
+      await send();
+      batch = [];
+      size = overhead;
+    }
+    size += bytes + (batch.length ? 1 : 0);
+    batch.push(row);
+  }
+  if (batch.length) await send();
+  return answers;
 }
 
 async function llmScores(
   ctx: ModuleContext,
   args: Parameters<typeof promptContext>[0] & { gaps: PromptGap[]; retry: boolean },
 ): Promise<Map<string, Suggestion>> {
-  const payload = (await ctx.complete({
-    system: PRIORITY_SYSTEM,
-    user: JSON.stringify({
+  const answers = await priorityAnswers(ctx, {
+    system: PRIORITY_SYSTEM, purpose: "priority-suggester", field: "gaps", reply: "gaps",
+    rows: args.gaps,
+    header: {
       ...promptContext(args),
       note: args.retry
-        ? "An earlier answer left these gaps unscored or without a rationale. Score every axis for each."
+        ? "An earlier answer left these gaps unscored or without a rationale. Return a number or explicit null for each axis and explain why."
         : undefined,
-      gaps: args.gaps,
-    }),
-    purpose: "priority-suggester",
-  })) as {
-    gaps?: { gap_id?: string; scores?: Record<string, unknown>; rationale?: string; references?: unknown }[];
-  };
+    },
+  });
   const map = new Map<string, Suggestion>();
-  for (const row of payload?.gaps ?? []) {
+  for (const row of answers) {
     if (!row.gap_id) continue;
     const scores: Record<string, number> = {};
     for (const axis of args.axes) {
       const value = row.scores?.[axis.id];
-      if (typeof value === "number" && Number.isFinite(value)) {
-        scores[axis.id] = Math.max(0, Math.min(100, Math.round(value)));
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100) {
+        scores[axis.id] = Math.round(value);
       }
     }
     const rationale = (row.rationale ?? "").trim();
     // Incomplete rows are left out so the caller asks again for them.
-    if (!rationale || args.axes.some((axis) => typeof scores[axis.id] !== "number")) continue;
+    if (!rationale || args.axes.some((axis) => typeof scores[axis.id] !== "number" && row.scores?.[axis.id] !== null)) continue;
     const supplied = args.gaps.find(gap => gap.id === row.gap_id)?.references ?? [];
     const references = inspectSuppliedJudgementReferences(supplied, row.references)
       .map(({ entity_type, entity_id, reason }) => ({ entity_type, entity_id, reason }));
@@ -211,20 +270,17 @@ async function llmReviews(
     retry: boolean;
   },
 ): Promise<Map<string, Review>> {
-  const payload = (await ctx.complete({
-    system: CRITIC_SYSTEM,
-    user: JSON.stringify({
+  const answers = await priorityAnswers(ctx, {
+    system: CRITIC_SYSTEM, purpose: "priority-critic", field: "placements", reply: "reviews",
+    rows: args.placements,
+    header: {
       ...promptContext(args),
       exchange: `${args.round} of ${PROPOSER_CRITIC_EXCHANGES}`,
       note: args.retry ? "An earlier answer left these gaps unreviewed. Review each." : undefined,
-      placements: args.placements,
-    }),
-    purpose: "priority-critic",
-  })) as {
-    reviews?: { gap_id?: string; verdict?: string; confidence?: unknown; note?: string }[];
-  };
+    },
+  });
   const map = new Map<string, Review>();
-  for (const row of payload?.reviews ?? []) {
+  for (const row of answers) {
     if (!row.gap_id) continue;
     if (row.verdict !== "keep" && row.verdict !== "revise") continue;
     if (typeof row.confidence !== "number" || !Number.isFinite(row.confidence)) continue;
@@ -255,7 +311,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
   outputSchema,
   freeze: freezeFacts,
   async run(input, ctx) {
-    const { state, axesConfig } = (ctx.replay?.facts as Awaited<ReturnType<typeof freezeFacts>> | undefined) ?? await freezeFacts(input);
+    const { state, axesConfig, asOf } = (ctx.replay?.facts as Awaited<ReturnType<typeof freezeFacts>> | undefined) ?? await freezeFacts(input);
     const ownerEvaluation = input.dry_run && ctx.purpose === "owner_evaluation";
     if (!ctx.replay?.evaluation && !ownerEvaluation) {
       requirePrioritizationReadiness(state);
@@ -273,7 +329,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
     // quadrant on an unchosen pair never becomes the working band (KAN-16).
     const pairChosen = pairOnly || axesConfig.updated_by !== "default";
     const scoredAxes = pairOnly ? [xAxis, yAxis] : axesConfig.axes;
-    const place = (scores: Record<string, number>) => ({
+    const place = (scores: Record<string, number>) => scores[xAxis.id] === undefined || scores[yAxis.id] === undefined ? { score: null, suggested_band: null } : ({
       score: quadrantScore({ xAxis, yAxis, scores }),
       suggested_band: quadrantBand({ xAxis, yAxis, scores }),
     });
@@ -297,6 +353,15 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
     }
 
     const gapById = new Map(openGaps.map((gap) => [gap.id, gap]));
+    function gapFacts(id: string) {
+      const gap = gapById.get(id)!;
+      const deadline = state.objectives.find(row => row.id === gap.objective_id)?.evidence_needed_by;
+      const days = asOf && deadline?.length === 10 && isTacticDate(deadline)
+        ? (Date.parse(deadline) - Date.parse(asOf)) / 86_400_000 : null;
+      return { days_to_evidence_deadline: days, references: suppliedJudgementRecords(state, [id]).map(row => ({
+        ...row, excerpt: row.excerpt.slice(0, REFERENCE_EXCERPT_CHARS),
+      })) };
+    }
     const describeGap = (id: string) => gapById.get(id)?.name ?? id;
     // The kernel hands similar past reviewer decisions (worked examples, KAN-79) to the proposer; the critic sees them too.
     let reviewerHints = "";
@@ -364,7 +429,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
                     name: gap.name,
                     statement: gap.statement,
                     domain: gap.domain,
-                    references: suppliedJudgementRecords(state, [id]),
+                    ...gapFacts(id),
                     previous: before ? { scores: before.axis_scores, rationale: before.rationale } : undefined,
                     objection: objections.get(id),
                   };
@@ -408,7 +473,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
                     domain: gap.domain,
                     scores: placement.axis_scores,
                     rationale: placement.rationale,
-                    references: suppliedJudgementRecords(state, [placement.gap_id]),
+                    ...gapFacts(placement.gap_id),
                     supporting_references: placement.references,
                   };
                 }),
@@ -459,12 +524,12 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
           if (placement.references.length && !references.length) throw new TrustedApplicationError("Supporting references changed. Regenerate the suggestion.");
           const current = await currentPlacement(placement.gap_id);
           const currentScores = (current?.axis_scores as Record<string, number> | undefined) ?? {};
-          const locked = Boolean(current?.validated || current?.needs_review);
+          const locked = Boolean(current?.validated);
           const humanAxes = humanAxesOf(current);
           const humanBand = current?.human_band ?? false;
           const placedAlready =
             typeof currentScores[xAxis.id] === "number" && typeof currentScores[yAxis.id] === "number";
-          if (current && input.only_missing && placedAlready) continue;
+          if (current && input.only_missing && placedAlready && !current.needs_review) continue;
           // Once a human has validated a band, the suggestion they judged is kept:
           // losing it would erase the suggestion-versus-validation delta. A
           // validated gap only gains scores on axes it was never placed on, so it
@@ -481,7 +546,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
           const values = locked
             ? {
                 gap_id: placement.gap_id,
-                run_id: current?.run_id ?? null,
+                run_id: current!.run_id,
                 axis_scores: { ...placement.axis_scores, ...currentScores },
                 suggested_band: current!.suggested_band,
                 suggested_rationale: current!.suggested_rationale,
@@ -501,7 +566,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
             : {
                 gap_id: placement.gap_id,
                 run_id: ctx.run.id,
-                axis_scores: { ...currentScores, ...placement.axis_scores, ...humanScores },
+                axis_scores: { ...Object.fromEntries(Object.entries(currentScores).filter(([id]) => !scoredAxes.some(axis => axis.id === id))), ...placement.axis_scores, ...humanScores },
                 suggested_band: placement.suggested_band,
                 suggested_rationale: placement.rationale,
                 suggested_references: placement.references,
@@ -511,8 +576,11 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
                     ? current.band
                     : pairChosen
                       ? placement.suggested_band
-                      : (current?.band ?? null),
+                      : null,
                 validated: false,
+                needs_review: current?.needs_review ?? false,
+                review_reason: current?.review_reason ?? null,
+                review_event_id: current?.review_event_id ?? null,
                 rationale: humanBand ? (current?.rationale ?? null) : null,
                 actor_name: humanBand ? (current?.actor_name ?? null) : null,
                 actor_function: humanBand ? (current?.actor_function ?? null) : null,
@@ -575,7 +643,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
         [key, key in consumed ? consumed[key as keyof IegpState] : key === "asset" || key === "objectives" ? value : Array.isArray(value) ? [] : value],
       )) as typeof source.state;
       return {
-        facts: { state, axesConfig: structuredClone(source.axesConfig) }, subject_ids: ids,
+        facts: { state, axesConfig: structuredClone(source.axesConfig), asOf: source.asOf }, subject_ids: ids,
         // Completeness/explanation ratios and band spread retain their definitions,
         // now measured only on the explicitly reserved open-gap subset.
         cases: ids.length ? [{ name: "heldout-open-list", input: { gap_ids: ids, dry_run: true } }] : [],
@@ -605,7 +673,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
         },
         {
           name: "band_spread",
-          value: new Set(placements.map((placement) => placement.suggested_band)).size,
+          value: new Set(placements.flatMap(placement => placement.suggested_band ? [placement.suggested_band] : [])).size,
           unit: "count",
         },
       ];
@@ -621,7 +689,7 @@ export type PlacementRecord = {
   /** Opaque snapshot token; send null only for a previously unset judgement. */
   version: string;
   axis_scores: Record<string, number>;
-  suggested_band: MatrixBand;
+  suggested_band: MatrixBand | null;
   /** Empty when no model has suggested a placement (a hand-placed gap). */
   suggested_rationale: string;
   suggested_references?: JudgementReference[];
@@ -641,7 +709,7 @@ export type PlacementRecord = {
   human_band?: boolean;
 };
 
-type Band = PlacementRecord["suggested_band"];
+type Band = MatrixBand;
 type PlacementRow = typeof placementsTable.$inferSelect;
 
 function toRecord(row: PlacementRow, state: IegpState): PlacementRecord {
@@ -650,7 +718,7 @@ function toRecord(row: PlacementRow, state: IegpState): PlacementRecord {
     run_id: row.run_id,
     version: placementVersion(row),
     axis_scores: (row.axis_scores as Record<string, number>) ?? {},
-    suggested_band: row.suggested_band as Band,
+    suggested_band: row.suggested_band as Band | null,
     suggested_rationale: row.suggested_rationale,
     suggested_references: row.suggested_references,
     support_status: inspectJudgementReferences(state, [row.gap_id], row.suggested_references).length ? "supported" : "unsupported",
@@ -821,9 +889,12 @@ async function saveManualDecision(args: ManualDecision, decide: (current: Placem
     await tx.execute(sql`LOCK TABLE gaps IN EXCLUSIVE MODE`);
     await lockObjectiveContext();
     const state = await loadState();
-    requirePrioritizationReadiness(state);
-    const gap = requireOpenGap(state, args.gap_id);
     const [current] = await tx.select().from(placementsTable).where(eq(placementsTable.gap_id, args.gap_id)).for("update");
+    // A context edit deliberately withdraws only this placement's confirmation.
+    // Let its owner revalidate that existing judgement while the broader inventory
+    // remains paused; ordinary placement edits still require full readiness.
+    if (!(confirm && current?.needs_review)) requirePrioritizationReadiness(state);
+    const gap = requireOpenGap(state, args.gap_id);
     if (args.expected_version === undefined || args.expected_version !== (current ? placementVersion(current) : null)) {
       throw new TrustedApplicationError("Priority changed or its version is missing. Your values and reason have not been saved. Close this dialog, refresh the page and review the latest priority, then retry with your reason.");
     }
@@ -845,7 +916,8 @@ async function saveManualDecision(args: ManualDecision, decide: (current: Placem
     }
     const row: PlacementRow = {
       gap_id: args.gap_id, run_id: current?.run_id ?? null,
-      suggested_band: current?.suggested_band ?? decision.band,
+      // A persisted null is an explicit model finding, not an absent row to fill.
+      suggested_band: current ? current.suggested_band : decision.band,
       suggested_rationale: current?.suggested_rationale ?? "",
       suggested_references: current?.suggested_references ?? [],
       ...decision, rationale, human_band: true,
@@ -952,5 +1024,5 @@ export type { StoredAxes };
 
 /** Freeze the source facts this stage consumes, before any proposal or human decision. */
 async function freezeFacts(input: z.infer<typeof inputSchema>) {
-  const [state, axesConfig] = await Promise.all([loadState(), loadAxes()]); return { state, axesConfig };
+  const [state, axesConfig] = await Promise.all([loadState(), loadAxes()]); return { state, axesConfig, asOf: nowIso().slice(0, 10) };
 }

@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS priority_axes (
 );
 CREATE TABLE IF NOT EXISTS priority_placements (
   gap_id text PRIMARY KEY, axis_scores jsonb NOT NULL,
-  suggested_band text NOT NULL, suggested_rationale text NOT NULL,
+  suggested_band text, suggested_rationale text NOT NULL,
   band text, validated boolean NOT NULL DEFAULT false, rationale text,
   actor_name text, actor_function text, at text NOT NULL
 );
@@ -127,6 +127,7 @@ export const WALKTHROUGH_DDL = [
 
 /** Columns S8 added to priority_placements for hand-set axes and bands. */
 export const S8_PLACEMENT_COLUMNS_DDL = [
+  "ALTER TABLE priority_placements ALTER COLUMN suggested_band DROP NOT NULL",
   "ALTER TABLE priority_placements ADD COLUMN IF NOT EXISTS run_id text",
   "ALTER TABLE priority_placements ADD COLUMN IF NOT EXISTS suggested_references jsonb NOT NULL DEFAULT '[]'::jsonb",
   "ALTER TABLE priority_placements ADD COLUMN IF NOT EXISTS needs_review boolean NOT NULL DEFAULT false",
