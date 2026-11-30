@@ -151,6 +151,9 @@ export function decodeTextBuffer(buffer: Buffer): string {
 type OfficeCell = { column: number; endColumn: number; paragraphs: string[] };
 type OfficeExtraction = { blocks: Omit<ParsedBlock, "id">[]; warnings: string[] };
 
+/** Keep table provenance metadata compact; complete header text remains its own source cell. */
+const MAX_TABLE_LOCATION_LABEL_CHARS = 256;
+
 /** Read a positive Word grid offset or span, falling back when the property is absent or invalid. */
 function wordGridValue(properties: string, property: "gridBefore" | "gridSpan", fallback: number): number {
   const tag = new RegExp(`<w:${property}(?=[\\s/>])[^>]*>`).exec(properties)?.[0] ?? "";
@@ -158,9 +161,31 @@ function wordGridValue(properties: string, property: "gridBefore" | "gridSpan", 
   return Number.isSafeInteger(value) && value > 0 ? value : fallback;
 }
 
-/** Read Word row properties from the start of a table row. */
+/** Read a direct child element without mistaking a nested table's child for its parent. */
+function directElementContents(xml: string, name: string): string {
+  const markup = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<(\/?)([\w:.-]+)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/g;
+  const open: { name: string; contentStart: number }[] = [];
+  for (const { 0: tag, 1: closing, 2: tagName, index } of xml.matchAll(markup)) {
+    if (!tagName || tag.endsWith("/>")) continue;
+    if (!closing) {
+      if (open.length === 0 && tagName === name) open.push({ name: tagName, contentStart: index + tag.length });
+      else open.push({ name: tagName, contentStart: 0 });
+      continue;
+    }
+    const element = open.pop();
+    if (element?.name === name && open.length === 0) return xml.slice(element.contentStart, index);
+  }
+  return "";
+}
+
+/** Read Word row properties from the direct children of a table row. */
 function wordRowProperties(row: string): string {
-  return /^\s*<w:trPr\b[^>]*>([\s\S]*?)<\/w:trPr>/.exec(row)?.[1] ?? "";
+  return directElementContents(row, "w:trPr");
+}
+
+/** Keep header context useful without repeating a large source header in every cell location. */
+function tableLocationLabel(label: string): string {
+  return label.length <= MAX_TABLE_LOCATION_LABEL_CHARS ? label : "";
 }
 
 /** Identify Word rows explicitly configured to repeat as table headers. */
@@ -214,14 +239,14 @@ function officeTableBlocks(
     const rowContents = row[1] ?? "";
     if (rowIndex > 0) isHeaderRow = isHeaderRow && namespace === "w" && isWordHeaderRow(rowContents);
     const cells = rowIndex === 0 ? firstCells : officeRowCells(rowContents, namespace);
-    const rowLabel = hasHeaderColumn && cells[0]?.column === 0 ? cells[0].paragraphs.join(" ") : "";
+    const rowLabel = hasHeaderColumn && cells[0]?.column === 0 ? tableLocationLabel(cells[0].paragraphs.join(" ")) : "";
     let headerIndex = 0;
     return cells.flatMap((cell) => {
       if (cell.paragraphs.length === 0) return [];
       while (header[headerIndex] && header[headerIndex]!.endColumn <= cell.column) headerIndex += 1;
       const headingCell = header[headerIndex];
       const columnLabel = headingCell && headingCell.column <= cell.column && headingCell.endColumn >= cell.endColumn
-        ? headingCell.paragraphs.join(" ")
+        ? tableLocationLabel(headingCell.paragraphs.join(" "))
         : "";
       const context = isHeaderRow ? [] : [
         columnLabel ? `column header: ${columnLabel}` : "",

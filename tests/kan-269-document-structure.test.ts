@@ -63,6 +63,41 @@ describe("KAN-269 document structure extraction", () => {
     });
   });
 
+  it("uses a Word row's direct properties after table exception properties", async () => {
+    const cell = (text: string) => `<w:tc><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`;
+    const buffer = await officeZip({
+      "word/document.xml": `<w:document><w:body><w:tbl>
+        <w:tr><w:tblPrEx><w:tblW w:w="123" w:type="dxa"/></w:tblPrEx><w:trPr><w:tblHeader/><w:gridBefore w:val="2"/></w:trPr>${cell("Region")}${cell("Coverage")}</w:tr>
+        <w:tr><w:trPr><w:gridBefore w:val="2"/></w:trPr>${cell("North")}${cell("34%")}</w:tr>
+      </w:tbl></w:body></w:document>`,
+    });
+
+    const document = await parseLocalDocument({ filename: "table-exceptions.docx", buffer });
+
+    expect(document.blocks.map((block) => [block.location.ref, block.text])).toEqual([
+      ["Table 1, row 1, column 3", "Region"],
+      ["Table 1, row 1, column 4", "Coverage"],
+      ["Table 1, row 2, column 3 (column header: Region)", "North"],
+      ["Table 1, row 2, column 4 (column header: Coverage)", "34%"],
+    ]);
+  });
+
+  it("keeps an oversized Word table header once as source rather than repeating it in every cell location", async () => {
+    const header = "H".repeat(10_800);
+    const cell = (text: string) => `<w:tc><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`;
+    const dataRows = Array.from({ length: 500 }, (_, index) => `<w:tr>${cell(`v${index}`)}</w:tr>`).join("");
+    const buffer = await officeZip({
+      "word/document.xml": `<w:document><w:body><w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr>${cell(header)}</w:tr>${dataRows}</w:tbl></w:body></w:document>`,
+    });
+
+    const units = await extractRawUnits({ filename: "wide-header.docx", buffer });
+
+    expect(units).toHaveLength(501);
+    expect(units[0]).toMatchObject({ text: header, location: { ref: "Table 1, row 1, column 1" } });
+    expect(units.slice(1).every((unit) => unit.location.ref.length < 100)).toBe(true);
+    expect(units.slice(1).every((unit) => !unit.location.ref.includes(header))).toBe(true);
+  });
+
   it("accepts markdown aliases, removes one UTF-8 BOM, and retains valid multilingual text", async () => {
     const document = await parseLocalDocument({
       filename: "fictional-brief.markdown",

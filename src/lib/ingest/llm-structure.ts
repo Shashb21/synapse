@@ -45,6 +45,11 @@ const BLOCK_KINDS = [
 /** Characters of source text per prompt; keeps each call well inside context. */
 const CHUNK_CHARS = 12_000;
 
+/** Largest serialized structure request, including mechanical location provenance. */
+export const MAX_STRUCTURE_REQUEST_CHARS = CHUNK_CHARS + 4_096;
+
+const STRUCTURE_RETRY_NOTE = "An earlier answer did not provide a valid parse for these units. For each unit, return verbatim blocks that cover its complete text in source order, using only the listed kinds. If the whole unit is noise, return no blocks and give a dropped_reason.";
+
 /**
  * The most one document may cost to parse (KAN-20): raw units (paragraphs,
  * slides, sheet rows) and LLM calls. A file over either is refused before any
@@ -166,15 +171,32 @@ function materializeSplitBlocks(unit: RawUnit, blocks: UnitAnswer["blocks"]): st
 }
 
 /** Split oversized extracted units without changing their source text or location. */
-function splitOversizedUnits(units: RawUnit[]): ParseUnit[] {
+function splitOversizedUnits(units: RawUnit[], envelopeChars: number): ParseUnit[] {
   return units.flatMap((unit, index) => {
-    if (unit.text.length <= CHUNK_CHARS) return [unit];
+    // Reserve the longest possible generated id before assigning ids to the pieces.
+    const metadataChars = JSON.stringify(promptUnit({ id: "u9007199254740991", unit: { ...unit, text: "" } })).length;
+    const available = MAX_STRUCTURE_REQUEST_CHARS - envelopeChars - metadataChars;
+    const encodedLength = (text: string) => JSON.stringify(text).length - 2;
+    if (unit.text.length <= CHUNK_CHARS && encodedLength(unit.text) <= available) return [unit];
+    if (available < 6) {
+      throw new TrustedApplicationError("A source location is too long to fit in a parse request. Shorten the heading or filename and upload again.", "parse_limit", 422);
+    }
 
     const parts: ParseUnit[] = [];
     const split_unit = { index, text: unit.text };
     let start = 0;
     while (start < unit.text.length) {
       let end = Math.min(start + CHUNK_CHARS, unit.text.length);
+      if (encodedLength(unit.text.slice(start, end)) > available) {
+        let low = start;
+        let high = end;
+        while (low + 1 < high) {
+          const middle = low + Math.floor((high - low) / 2);
+          if (encodedLength(unit.text.slice(start, middle)) <= available) low = middle;
+          else high = middle;
+        }
+        end = low;
+      }
       // String indexes are UTF-16 code-unit offsets. Move the boundary back
       // when it would leave a surrogate pair split across two prompts.
       if (
@@ -188,7 +210,7 @@ function splitOversizedUnits(units: RawUnit[]): ParseUnit[] {
         end -= 1;
       }
       parts.push({
-        location: unit.location,
+        ...unit,
         text: unit.text.slice(start, end),
         preserveBoundaryWhitespace: true,
         split_unit,
@@ -292,18 +314,37 @@ function readAnswer(unit: RawUnit, row: unknown): UnitAnswer | undefined {
   return { blocks: out, dropped_reason: reason || null };
 }
 
-function chunk(units: { id: string; unit: RawUnit }[]): { id: string; unit: RawUnit }[][] {
-  const chunks: { id: string; unit: RawUnit }[][] = [];
-  let current: { id: string; unit: RawUnit }[] = [];
-  let size = 0;
+type PromptUnit = { id: string; unit: RawUnit };
+
+/** Project a source unit into the wire format used by both sizing and the actual request. */
+function promptUnit({ id, unit }: PromptUnit) {
+  return { unit: id, location: unit.location.ref, heading: unit.heading, text: unit.text };
+}
+
+function structureRequestUser(filename: string, units: PromptUnit[], note?: string): string {
+  return JSON.stringify({ filename, note, units: units.map(promptUnit) });
+}
+
+/** Preserve historical source chunk boundaries unless serialized JSON needs an earlier break. */
+function chunk(units: PromptUnit[], envelopeChars: number): PromptUnit[][] {
+  const chunks: PromptUnit[][] = [];
+  let current: PromptUnit[] = [];
+  let sourceChars = 0;
+  let requestChars = envelopeChars;
   for (const entry of units) {
-    if (current.length > 0 && size + entry.unit.text.length > CHUNK_CHARS) {
+    const unitChars = JSON.stringify(promptUnit(entry)).length;
+    if (current.length && (
+      sourceChars + entry.unit.text.length > CHUNK_CHARS ||
+      requestChars + 1 + unitChars > MAX_STRUCTURE_REQUEST_CHARS
+    )) {
       chunks.push(current);
       current = [];
-      size = 0;
+      sourceChars = 0;
+      requestChars = envelopeChars;
     }
+    requestChars += (current.length ? 1 : 0) + unitChars;
+    sourceChars += entry.unit.text.length;
     current.push(entry);
-    size += entry.unit.text.length;
   }
   if (current.length > 0) chunks.push(current);
   return chunks;
@@ -323,8 +364,9 @@ export async function structureWithLlm(args: {
   dropped_units: DroppedUnit[];
   split_units: Partial<Record<number, SplitUnit>>;
 }> {
-  const entries = splitOversizedUnits(args.units).map((unit, index) => ({ id: `u${index + 1}`, unit }));
-  const groups = chunk(entries);
+  const envelopeChars = structureRequestUser(args.filename, [], STRUCTURE_RETRY_NOTE).length;
+  const entries = splitOversizedUnits(args.units, envelopeChars).map((unit, index) => ({ id: `u${index + 1}`, unit }));
+  const groups = chunk(entries, envelopeChars);
   const requiredCalls = groups.length + (args.includeStakeholder ? 1 : 0);
   const label = args.includeStakeholder ? "This document" : args.filename;
   const tooLong = parseLimitError(label, entries.length, requiredCalls);
@@ -342,21 +384,10 @@ export async function structureWithLlm(args: {
       describe: (id) => `${byId.get(id)!.location.ref} (${id})`,
       remedy: "upload the file again or switch the parse route in /admin/control.",
       ask: async (missing, attempt) => {
+        const units = missing.map((id) => ({ id, unit: byId.get(id)! }));
         const payload = (await args.ask({
           system: STRUCTURE_SYSTEM,
-          user: JSON.stringify({
-            filename: args.filename,
-            note:
-              attempt > 1
-                ? "An earlier answer did not provide a valid parse for these units. For each unit, return verbatim blocks that cover its complete text in source order, using only the listed kinds. If the whole unit is noise, return no blocks and give a dropped_reason."
-                : undefined,
-            units: missing.map((id) => ({
-              unit: id,
-              location: byId.get(id)!.location.ref,
-              heading: byId.get(id)!.heading,
-              text: byId.get(id)!.text,
-            })),
-          }),
+          user: structureRequestUser(args.filename, units, attempt > 1 ? STRUCTURE_RETRY_NOTE : undefined),
           purpose: `parse-structure:${index + 1}`,
         })) as { units?: { unit?: string }[] } | null;
         const map = new Map<string, UnitAnswer>();
