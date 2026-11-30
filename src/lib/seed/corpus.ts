@@ -36,6 +36,7 @@ function withIds(doc: SeedDoc): ParsedDocument {
     ingested_at: "2026-09-14T10:00:00.000Z",
     blocks,
     fullText: blocks.map((b) => `[${b.location.ref}] ${b.text}`).join("\n"),
+    extraction_warnings: [],
   };
 }
 

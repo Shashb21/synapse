@@ -82,21 +82,12 @@ export function mimeForFilename(filename: string): string {
 
 async function parsePptx(buffer: Buffer): Promise<Omit<ParsedBlock, "id">[]> {
   const zip = await JSZip.loadAsync(buffer);
-  const slideFiles = Object.keys(zip.files)
-    .filter((f) => /^ppt\/slides\/slide\d+\.xml$/i.test(f))
-    .sort((a, b) => {
-      const na = Number(a.match(/slide(\d+)/i)?.[1] ?? 0);
-      const nb = Number(b.match(/slide(\d+)/i)?.[1] ?? 0);
-      return na - nb;
-    });
-
-  const hiddenSlides = await hiddenPptxSlides(zip);
+  const slides = await pptxSlides(zip);
   const blocks: Omit<ParsedBlock, "id">[] = [];
-  for (const file of slideFiles) {
+  for (const { file, position, hidden } of slides) {
     const xml = await zip.files[file]!.async("string");
-    const n = Number(file.match(/slide(\d+)/i)?.[1] ?? 0);
-    if (hiddenSlides.has(file)) continue;
-    const location = { kind: "slide" as const, ref: `Slide ${n}` };
+    if (hidden) continue;
+    const location = { kind: "slide" as const, ref: `Slide ${position}` };
     // Remove tables before handling shapes, so each cell is emitted once with its context.
     const tables = [...xml.matchAll(/<a:tbl\b[^>]*>([\s\S]*?)<\/a:tbl>/g)];
     const withoutTables = xml.replace(/<a:tbl\b[^>]*>[\s\S]*?<\/a:tbl>/g, "");
@@ -109,12 +100,18 @@ async function parsePptx(buffer: Buffer): Promise<Omit<ParsedBlock, "id">[]> {
     }
     tables.forEach((table, tableIndex) => {
       const rows = [...(table[1] ?? "").matchAll(/<a:tr\b[^>]*>([\s\S]*?)<\/a:tr>/g)];
+      const headerCells = [...(rows[0]?.[1] ?? "").matchAll(/<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/g)]
+        .map((cell) => paragraphsIn(cell[1] ?? "", "a").join(" ").trim());
       rows.forEach((row, rowIndex) => {
         [...(row[1] ?? "").matchAll(/<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/g)].forEach((cell, cellIndex) => {
           const text = paragraphsIn(cell[1] ?? "", "a").join("\n").trim();
           if (!text) return;
+          const context = rowIndex === 0 ? [] : [
+            headerCells[cellIndex] ? `column header: ${headerCells[cellIndex]}` : "",
+            headerCells[0] && cellIndex > 0 ? `row header: ${headerCells[0]}` : "",
+          ].filter(Boolean);
           blocks.push({
-            location: { kind: "slide", ref: `Slide ${n} table ${tableIndex + 1}, row ${rowIndex + 1}, column ${cellIndex + 1}` },
+            location: { kind: "slide", ref: `Slide ${position} table ${tableIndex + 1}, row ${rowIndex + 1}, column ${cellIndex + 1}${context.length ? ` (${context.join("; ")})` : ""}` },
             heading: `Table ${tableIndex + 1}`,
             text,
             kind: "table_cell",
@@ -123,29 +120,46 @@ async function parsePptx(buffer: Buffer): Promise<Omit<ParsedBlock, "id">[]> {
       });
     });
   }
-  await appendPptxNotes(zip, blocks, hiddenSlides);
+  await appendPptxNotes(zip, blocks, slides);
   return blocks;
 }
 
-async function hiddenPptxSlides(zip: JSZip): Promise<Set<string>> {
+type PptxSlide = { file: string; position: number; hidden: boolean };
+
+/** Presentation relationships define displayed slide order, not part filenames. */
+async function pptxSlides(zip: JSZip): Promise<PptxSlide[]> {
   const presentation = zip.file("ppt/presentation.xml");
   const relationships = zip.file("ppt/_rels/presentation.xml.rels");
-  if (!presentation || !relationships) return new Set();
+  const fallback = Object.keys(zip.files)
+    .filter((file) => /^ppt\/slides\/slide\d+\.xml$/i.test(file))
+    .sort((a, b) => Number(a.match(/slide(\d+)/i)?.[1]) - Number(b.match(/slide(\d+)/i)?.[1]));
+  if (!presentation || !relationships) return Promise.all(fallback.map(async (file, index) => ({
+    file,
+    position: index + 1,
+    hidden: /<p:sld\b[^>]*\bshow=["']0["']/i.test(await zip.files[file]!.async("string")),
+  })));
   const [presentationXml, relationshipXml] = await Promise.all([presentation.async("string"), relationships.async("string")]);
-  const targets = new Map([...relationshipXml.matchAll(/<Relationship\b[^>]*\bId=["']([^"']+)["'][^>]*\bTarget=["']([^"']+)["'][^>]*\/?>(?:<\/Relationship>)?/g)]
-    .map((match) => [match[1]!, `ppt/${match[2]!.replace(/^\.\.\//, "")}`]));
-  return new Set([...presentationXml.matchAll(/<p:sldId\b([^>]*)\/?>(?:<\/p:sldId>)?/g)]
-    .filter((match) => /\bshow=["']0["']/.test(match[1] ?? ""))
-    .map((match) => /\br:id=["']([^"']+)["']/.exec(match[1] ?? "")?.[1])
-    .filter((id): id is string => Boolean(id))
-    .map((id) => targets.get(id))
-    .filter((target): target is string => Boolean(target)));
+  const attribute = (text: string, name: string) => new RegExp(`\\b${name}=["']([^"']+)["']`, "i").exec(text)?.[1];
+  const targets = new Map([...relationshipXml.matchAll(/<Relationship\b([^>]*)\/?>(?:<\/Relationship>)?/g)]
+    .map((match) => [attribute(match[1] ?? "", "Id"), attribute(match[1] ?? "", "Target")] as const)
+    .filter((row): row is readonly [string, string] => Boolean(row[0] && row[1]))
+    .map(([id, target]) => [id, `ppt/${target.replace(/^\.\.\//, "")}`]));
+  const ordered = [...presentationXml.matchAll(/<p:sldId\b([^>]*)\/?>(?:<\/p:sldId>)?/g)]
+    .map((match) => attribute(match[1] ?? "", "r:id"))
+    .map((id) => id ? targets.get(id) : undefined)
+    .filter((file): file is string => Boolean(file && zip.file(file)));
+  const files = ordered.length ? ordered : fallback;
+  return Promise.all(files.map(async (file, index) => ({
+    file,
+    position: index + 1,
+    hidden: /<p:sld\b[^>]*\bshow=["']0["']/i.test(await zip.files[file]!.async("string")),
+  })));
 }
 
 async function appendPptxNotes(
   zip: JSZip,
   blocks: Omit<ParsedBlock, "id">[],
-  hiddenSlides: Set<string>,
+  slides: PptxSlide[],
 ): Promise<void> {
   const noteFiles = Object.keys(zip.files).filter((file) => /^ppt\/notesSlides\/notesSlide\d+\.xml$/i.test(file));
   for (const file of noteFiles) {
@@ -153,12 +167,13 @@ async function appendPptxNotes(
     const rels = zip.file(`ppt/notesSlides/_rels/notesSlide${noteNumber}.xml.rels`);
     const relXml = rels ? await rels.async("string") : "";
     const target = /Target=["'][^"']*slide(\d+)\.xml["']/i.exec(relXml)?.[1];
-    const slideNumber = Number(target ?? noteNumber);
-    if (hiddenSlides.has(`ppt/slides/slide${slideNumber}.xml`)) continue;
+    const sourceFile = target ? `ppt/slides/slide${target}.xml` : `ppt/slides/slide${noteNumber}.xml`;
+    const slide = slides.find((candidate) => candidate.file === sourceFile);
+    if (slide?.hidden) continue;
     const xml = await zip.files[file]!.async("string");
     paragraphsIn(xml, "a").forEach((text, index) => blocks.push(officeBlock(
       text,
-      { kind: "slide", ref: `Slide ${slideNumber} notes` },
+      { kind: "slide", ref: `Slide ${slide?.position ?? noteNumber} notes` },
       index,
       "Speaker notes",
     )));
@@ -180,10 +195,17 @@ async function parseDocx(buffer: Buffer): Promise<Omit<ParsedBlock, "id">[]> {
     if (value.startsWith("<w:tbl")) {
       tableIndex += 1;
       [...value.matchAll(/<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g)].forEach((row, rowIndex) => {
+        const rows = [...value.matchAll(/<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g)];
+        const headerCells = [...(rows[0]?.[1] ?? "").matchAll(/<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g)]
+          .map((cell) => paragraphsIn(cell[1] ?? "", "w").join(" ").trim());
         [...(row[1] ?? "").matchAll(/<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g)].forEach((cell, cellIndex) => {
           const text = paragraphsIn(cell[1] ?? "", "w").join("\n").trim();
+          const context = rowIndex === 0 ? [] : [
+            headerCells[cellIndex] ? `column header: ${headerCells[cellIndex]}` : "",
+            headerCells[0] && cellIndex > 0 ? `row header: ${headerCells[0]}` : "",
+          ].filter(Boolean);
           if (text) blocks.push({
-            location: { kind: "page", ref: `Table ${tableIndex}, row ${rowIndex + 1}, column ${cellIndex + 1}` },
+            location: { kind: "section", ref: `Table ${tableIndex}, row ${rowIndex + 1}, column ${cellIndex + 1}${context.length ? ` (${context.join("; ")})` : ""}` },
             heading: `Table ${tableIndex}`,
             text,
             kind: "table_cell",
@@ -197,12 +219,34 @@ async function parseDocx(buffer: Buffer): Promise<Omit<ParsedBlock, "id">[]> {
     const style = /<w:pStyle\b[^>]*\bw:val=["']([^"']+)["']/.exec(value)?.[1] ?? "";
     const heading = /^heading\d*$/i.test(style.replace(/\s/g, "")) ? text : undefined;
     blocks.push({
-      ...officeBlock(text, { kind: "page", ref: `p.${Math.floor(paragraphIndex / 4) + 1}` }, paragraphIndex, heading),
+      ...officeBlock(text, { kind: "section", ref: `Paragraph ${paragraphIndex + 1}` }, paragraphIndex, heading),
       kind: heading && paragraphIndex !== 0 ? "heading" : paragraphIndex === 0 ? "title" : text.length > 140 ? "paragraph" : "bullet",
     });
     paragraphIndex += 1;
   }
   return blocks;
+}
+
+/** Report observed non-text Office content without turning metadata into source text. */
+async function officeExtractionWarnings(buffer: Buffer, format: "pptx" | "docx"): Promise<string[]> {
+  const zip = await JSZip.loadAsync(buffer);
+  if (format === "docx") {
+    const xml = await zip.file("word/document.xml")?.async("string");
+    return xml && /<w:(?:drawing|object|pict|altChunk)\b/i.test(xml)
+      ? ["non-text Word objects were not extracted; review drawings, embedded objects, or image-only content"]
+      : [];
+  }
+  const slides = await pptxSlides(zip);
+  const warnings: string[] = [];
+  for (const slide of slides) {
+    if (slide.hidden) continue;
+    const xml = await zip.files[slide.file]!.async("string");
+    const withoutTables = xml.replace(/<a:tbl\b[^>]*>[\s\S]*?<\/a:tbl>/g, "");
+    if (/<p:pic\b|<c:chart\b|<p:graphicFrame\b/i.test(withoutTables)) {
+      warnings.push(`Slide ${slide.position} contains image, chart, or unsupported object content that was not extracted`);
+    }
+  }
+  return warnings;
 }
 
 function parseXlsx(buffer: Buffer): Omit<ParsedBlock, "id">[] {
@@ -250,10 +294,13 @@ export async function parseLocalDocument(args: {
   const mime = args.mime || mimeForFilename(args.filename);
   const lower = args.filename.toLowerCase();
   let blocks: Omit<ParsedBlock, "id">[] = [];
+  let extractionWarnings: string[] = [];
   if (lower.endsWith(".pptx") || mime === PPTX) {
     blocks = await parsePptx(args.buffer);
+    extractionWarnings = await officeExtractionWarnings(args.buffer, "pptx");
   } else if (lower.endsWith(".docx") || mime === DOCX) {
     blocks = await parseDocx(args.buffer);
+    extractionWarnings = await officeExtractionWarnings(args.buffer, "docx");
   } else if (lower.endsWith(".xlsx") || lower.endsWith(".xls") || mime === XLSX_MIME) {
     blocks = parseXlsx(args.buffer);
   } else if (
@@ -306,5 +353,6 @@ export async function parseLocalDocument(args: {
     ingested_at: new Date().toISOString(),
     blocks: numbered,
     fullText: numbered.map((b) => `[${b.location.ref}] ${b.text}`).join("\n"),
+    extraction_warnings: extractionWarnings,
   };
 }

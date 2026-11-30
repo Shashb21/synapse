@@ -79,6 +79,8 @@ export const parsedDocumentSchema = z.object({
   ingested_at: z.string(),
   blocks: z.array(parsedBlockSchema),
   fullText: z.string(),
+  /** Mechanical extraction omissions; never model-generated source text. */
+  extraction_warnings: z.array(z.string()).default([]),
 });
 
 export const themeLinkSchema = z.object({

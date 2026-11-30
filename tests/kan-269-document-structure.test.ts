@@ -12,10 +12,11 @@ async function officeZip(files: Record<string, string>): Promise<Buffer> {
 describe("KAN-269 document structure extraction", () => {
   it("groups PowerPoint runs, excludes hidden slides, and keeps notes and table locations", async () => {
     const buffer = await officeZip({
-      "ppt/presentation.xml": '<p:presentation><p:sldIdLst><p:sldId r:id="rId1"/><p:sldId r:id="rId2" show="0"/></p:sldIdLst></p:presentation>',
-      "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>',
-      "ppt/slides/slide1.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Joined </a:t></a:r><a:r><a:t>run &amp; &#x41;</a:t></a:r></a:p></p:txBody></p:sp><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Cell 1</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></p:sld>',
-      "ppt/slides/slide2.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Do not ingest</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
+      "ppt/presentation.xml": '<p:presentation><p:sldIdLst><p:sldId r:id="rId2"/><p:sldId r:id="rId1"/><p:sldId r:id="rId3"/></p:sldIdLst></p:presentation>',
+      "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/><Relationship Id="rId3" Target="slides/slide3.xml"/></Relationships>',
+      "ppt/slides/slide1.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Joined </a:t></a:r><a:r><a:t>run &amp; &#x41;</a:t></a:r></a:p></p:txBody></p:sp><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Metric</a:t></a:r></a:p></a:txBody></a:tc></a:tr><a:tr><a:tc><a:txBody><a:p><a:r><a:t>34%</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></p:sld>',
+      "ppt/slides/slide2.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Visible first</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
+      "ppt/slides/slide3.xml": '<p:sld show="0"><p:sp><p:txBody><a:p><a:r><a:t>Do not ingest</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
       "ppt/notesSlides/notesSlide1.xml": '<p:notes><p:sp><p:txBody><a:p><a:r><a:t>Explicit note</a:t></a:r></a:p></p:txBody></p:sp></p:notes>',
       "ppt/notesSlides/_rels/notesSlide1.xml.rels": '<Relationships><Relationship Target="../../slides/slide1.xml"/></Relationships>',
     });
@@ -23,24 +24,29 @@ describe("KAN-269 document structure extraction", () => {
     const document = await parseLocalDocument({ filename: "fictional-deck.pptx", buffer });
 
     expect(document.blocks.map((block) => [block.location.ref, block.text])).toEqual([
-      ["Slide 1", "Joined run & A"],
-      ["Slide 1 table 1, row 1, column 1", "Cell 1"],
-      ["Slide 1 notes", "Explicit note"],
+      ["Slide 1", "Visible first"],
+      ["Slide 2", "Joined run & A"],
+      ["Slide 2 table 1, row 1, column 1", "Metric"],
+      ["Slide 2 table 1, row 2, column 1 (column header: Metric)", "34%"],
+      ["Slide 2 notes", "Explicit note"],
     ]);
     expect(document.fullText).not.toContain("Do not ingest");
   });
 
   it("preserves Word heading, paragraph, and table cell context", async () => {
     const buffer = await officeZip({
-      "word/document.xml": '<w:document><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Evidence plan</w:t></w:r></w:p><w:p><w:r><w:t>Readable body paragraph</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Landscape</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
+      "word/document.xml": '<w:document><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Evidence plan</w:t></w:r></w:p><w:p><w:r><w:t>Readable body paragraph</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Region</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Coverage</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>North</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>34%</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
     });
 
     const document = await parseLocalDocument({ filename: "fictional-report.docx", buffer });
 
     expect(document.blocks.map((block) => [block.location.ref, block.kind, block.text])).toEqual([
-      ["p.1", "title", "Evidence plan"],
-      ["p.1", "bullet", "Readable body paragraph"],
-      ["Table 1, row 1, column 1", "table_cell", "Landscape"],
+      ["Paragraph 1", "title", "Evidence plan"],
+      ["Paragraph 2", "bullet", "Readable body paragraph"],
+      ["Table 1, row 1, column 1", "table_cell", "Region"],
+      ["Table 1, row 1, column 2", "table_cell", "Coverage"],
+      ["Table 1, row 2, column 1 (column header: Region)", "table_cell", "North"],
+      ["Table 1, row 2, column 2 (column header: Coverage; row header: Region)", "table_cell", "34%"],
     ]);
     expect(document.blocks[0]!.heading).toBe("Evidence plan");
   });
@@ -64,8 +70,12 @@ describe("KAN-269 document structure extraction", () => {
       "word/document.xml": '<w:document><w:body><w:p><w:r><w:drawing/></w:r></w:p></w:body></w:document>',
     });
 
-    await expect(extractRawUnits({ filename: "partial.pptx", buffer: partiallyReadable })).resolves.toEqual([
-      { location: { kind: "slide", ref: "Slide 1" }, text: "Available source" },
+    await expect(extractRawUnits({ filename: "partial.pptx", buffer: partiallyReadable })).resolves.toMatchObject([
+      {
+        location: { kind: "slide", ref: "Slide 1" },
+        text: "Available source",
+        extraction_warnings: [expect.stringMatching(/not extracted/i)],
+      },
     ]);
     await expect(parseLocalDocument({ filename: "images-only.docx", buffer: empty })).rejects.toThrow(/contains no readable text.*text-readable version/i);
   });

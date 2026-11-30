@@ -17,6 +17,10 @@ import { mimeForFilename, parseLocalDocument } from "./local-parse";
 export type RawUnit = {
   location: ParsedBlock["location"];
   text: string;
+  /** Mechanical structural context for the model; it is never source text. */
+  heading?: string;
+  /** Observed source omissions attached to the first available unit. */
+  extraction_warnings?: string[];
   /** Internal marker for slices whose edge whitespace is part of source fidelity. */
   preserveBoundaryWhitespace?: boolean;
 };
@@ -222,7 +226,12 @@ export async function extractRawUnits(args: {
   // The local extractors already read PPTX, DOCX, XLSX and text; only their
   // text and location are kept — the headings and kinds they guessed are not.
   const local = await parseLocalDocument(args);
-  return local.blocks.map((block) => ({ location: block.location, text: block.text }));
+  return local.blocks.map((block, index) => ({
+    location: block.location,
+    text: block.text,
+    heading: block.heading,
+    ...(index === 0 && local.extraction_warnings.length ? { extraction_warnings: local.extraction_warnings } : {}),
+  }));
 }
 
 /** A unit the model judged to be noise, kept verbatim so a human can restore it. */
@@ -327,7 +336,12 @@ export async function structureWithLlm(args: {
               attempt > 1
                 ? "An earlier answer did not provide a valid parse for these units. For each unit, return verbatim blocks that cover its complete text in source order, using only the listed kinds. If the whole unit is noise, return no blocks and give a dropped_reason."
                 : undefined,
-            units: missing.map((id) => ({ unit: id, location: byId.get(id)!.location.ref, text: byId.get(id)!.text })),
+            units: missing.map((id) => ({
+              unit: id,
+              location: byId.get(id)!.location.ref,
+              heading: byId.get(id)!.heading,
+              text: byId.get(id)!.text,
+            })),
           }),
           purpose: `parse-structure:${index + 1}`,
         })) as { units?: { unit?: string }[] } | null;
@@ -420,9 +434,11 @@ export async function parseWithLlm(args: {
   dropped_units: DroppedUnit[];
   split_units: Partial<Record<number, SplitUnit>>;
   stakeholder_rationale: string;
+  extraction_warnings: string[];
 }> {
   const mime = args.mime || mimeForFilename(args.filename);
   const units = await extractRawUnits({ filename: args.filename, buffer: args.buffer, mime });
+  const extraction_warnings = units.flatMap((unit) => unit.extraction_warnings ?? []);
   const requestBudget = args.requestBudget ?? createParseRequestBudget();
   const ask: Ask = (request) => args.ask({ ...request, requestBudget });
   const { blocks, dropped, dropped_units, split_units } = await structureWithLlm({ filename: args.filename, units, includeStakeholder: true, ask });
@@ -440,10 +456,12 @@ export async function parseWithLlm(args: {
       ingested_at: new Date().toISOString(),
       blocks: numbered,
       fullText: numbered.map((block) => `[${block.location.ref}] ${block.text}`).join("\n"),
+      extraction_warnings,
     },
     dropped,
     dropped_units,
     split_units,
     stakeholder_rationale: stakeholder.rationale,
+    extraction_warnings,
   };
 }
