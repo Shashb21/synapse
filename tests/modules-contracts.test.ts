@@ -37,6 +37,7 @@ import { addMonths, buildTimeline, monthsBetween, timelineCandidates } from "@/m
 import { buildSeed } from "@/lib/iegp/seed";
 import { displayedGapStatus } from "@/lib/iegp/engine";
 import { revisionCompletion } from "@/modules/kernel/prompt-variant";
+import { VELMARA_DEMO_FIXTURE } from "@/lib/demo/replay-provider";
 
 
 /** Test-only judge for exercising the kernel loop: accepts what the critic kept above a floor. */
@@ -325,6 +326,28 @@ describe("the locked agentic loop", () => {
     expect(outcome.rounds).toHaveLength(PROPOSER_CRITIC_EXCHANGES);
     expect(outcome.critiques).toMatchObject([{ note: "revision-4", score: 95 }]);
     expect(outcome.judged[0]!.note).toBe("revision-4");
+  });
+
+  it("preserves the checked-in demo dialogue without a fourth critic request", async () => {
+    const recorder = new RunRecorder({
+      workspace_id: "test", stage: "S2", module_id: "loop.test", module_version: "1.0.0",
+      actor: { name: "Loop Test", function: "medical_affairs" }, input: {},
+    });
+    const context = fakeContext(recorder);
+    context.route.demo = { workspace_id: "test", fixture: VELMARA_DEMO_FIXTURE, mode: "replay" };
+    const reviewed: string[] = [];
+    await runAgenticCycle<Candidate>(context, "S2", {
+      subjectOf: (candidate) => candidate.id,
+      proposer: { local: ({ round }) => [{ id: "candidate", text: `revision-${round}` }] },
+      critic: (candidates) => {
+        const text = candidates[0]!.text;
+        reviewed.push(text);
+        return [{ subject: "candidate", verdict: "revise" as const, note: text, score: 20 }];
+      },
+      judge: testJudge<Candidate>((candidate) => candidate.id),
+    });
+
+    expect(reviewed).toEqual(["revision-1", "revision-2", "revision-3"]);
   });
 
   it("stops before another revision cycle when current candidates already have usable evidence", async () => {

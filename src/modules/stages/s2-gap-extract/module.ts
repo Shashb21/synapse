@@ -470,8 +470,8 @@ async function reviewWithModel(
               statement: candidate.statement,
               domain: candidate.domain,
               source_quote: candidate.source_quote,
-              review_criteria: GAP_CRITIC_CRITERIA,
-              source_block: !sourceBlock ? undefined : {
+              review_criteria: ctx.route.demo?.mode === "replay" ? undefined : GAP_CRITIC_CRITERIA,
+              source_block: ctx.route.demo?.mode === "replay" || !sourceBlock ? undefined : {
                 id: sourceBlock.id,
                 heading: sourceBlock.heading,
                 location: sourceBlock.location,

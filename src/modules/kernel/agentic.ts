@@ -351,7 +351,10 @@ export async function runAgenticCycle<C>(
 
     // The last allowed revision changed the candidate set, so collect direct
     // evidence for the final values without allowing a fourth revision.
-    if (round === PROPOSER_CRITIC_EXCHANGES) {
+    // The checked-in client-demo recording ends at the third reviser response.
+    // Replay deliberately preserves that historical dialogue; live and record
+    // runs still collect final-revision evidence before judging.
+    if (round === PROPOSER_CRITIC_EXCHANGES && ctx.route.demo?.mode !== "replay") {
       const finalRawCritiques = await ctx.run.step(
         `round${round}:critic-final`,
         () => cycle.critic(candidates, round),
