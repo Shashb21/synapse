@@ -1,8 +1,8 @@
 import { stageWrite, staleStage } from "@/modules/kernel/stage-publication";
-import { customerErrorMessage, DemoRecordingWriteError } from "@/modules/kernel/stage-errors";
+import { customerErrorMessage, DemoRecordingWriteError, TrustedApplicationError } from "@/modules/kernel/stage-errors";
 import { DemoReplayMissError } from "@/lib/demo/replay";
 import { queueSourceComparison } from "@/lib/ingest/compare-source";
-import { desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db, ensurePlatformSchema } from "@/modules/kernel/db";
 import { inEvaluationIsolation } from "@/modules/kernel/evaluation-isolation";
@@ -37,7 +37,7 @@ import {
   type SourceFileRecord,
   unparsedFileIds,
 } from "@/modules/stages/s0-upload/module";
-import { SOURCE_FILES_DDL } from "@/modules/stages/s0-upload/schema";
+import { SOURCE_FILES_DDL, sourceFiles } from "@/modules/stages/s0-upload/schema";
 import { currentModelRun, ModelRunStop } from "@/modules/kernel/model-run";
 import { ModelAnswerError, ProviderError } from "@/modules/llm/provider-error";
 import {
@@ -111,12 +111,12 @@ async function captureParseFiles(input: ParseInput) {
   const ids = requested ?? [...versions.keys()];
   let documents: ParseOutput["documents"] = [];
   if (input.reuse_existing && ids.length) {
-    documents = await db().selectDistinctOn([parsedDocuments.file_id], {
+    const { headers } = await currentSourceParses({ file_ids: ids });
+    documents = await db().select({
       id: parsedDocuments.id, file_id: parsedDocuments.file_id, source_id: parsedDocuments.source_id,
       parser: parsedDocuments.parser, blocks: sql<number>`jsonb_array_length(${parsedDocuments.blocks})`,
       quality: sql<ParseQuality>`${parsedDocuments.quality}`,
-    }).from(parsedDocuments).where(inArray(parsedDocuments.file_id, ids))
-      .orderBy(parsedDocuments.file_id, desc(parsedDocuments.parsed_at), desc(parsedDocuments.id));
+    }).from(parsedDocuments).where(inArray(parsedDocuments.id, headers.map(header => header.id)));
   }
   const reused = new Set(documents.map(doc => doc.file_id));
   const files = ids.filter(id => !reused.has(id)).map(file_id => ({ file_id, version: versions.get(file_id) }));
@@ -428,4 +428,72 @@ export async function parsedDocument(id: string): Promise<ParsedDocumentRecord |
   await ensurePlatformSchema([PARSED_DOCUMENTS_DDL]);
   const rows = await db().select().from(parsedDocuments).where(eq(parsedDocuments.id, id)).limit(1);
   return rows[0] ? toRecord(rows[0]) : null;
+}
+
+/** Find the latest parse for each live source, resolving selected historical IDs to their current source. */
+export async function currentSourceParses(scope: { file_ids?: string[]; document_ids?: string[] } = {}) {
+  await ensurePlatformSchema([SOURCE_FILES_DDL, PARSED_DOCUMENTS_DDL]);
+  const { id, file_id, source_id, parsed_at, parser, parser_version, duration_ms } = parsedDocuments;
+  const missingOrCurrentFile = or(isNull(sourceFiles.id), eq(sourceFiles.source_id, source_id));
+  // A reset or import can reuse a source ID. Ignore history from before this source was created.
+  const currentSource = and(eq(iegp.sources.id, source_id), gte(parsed_at, iegp.sources.ingested_at));
+  const selected = scope.document_ids
+    ? await db().select({ id, source_id }).from(parsedDocuments)
+        .leftJoin(sourceFiles, eq(sourceFiles.id, file_id)).innerJoin(iegp.sources, currentSource)
+        .where(and(inArray(id, scope.document_ids), missingOrCurrentFile))
+    : undefined;
+  const headers = await db()
+    .selectDistinctOn([source_id], { id, file_id, source_id, parsed_at, parser, parser_version, duration_ms })
+    .from(parsedDocuments).leftJoin(sourceFiles, eq(sourceFiles.id, file_id)).innerJoin(iegp.sources, currentSource)
+    .where(and(
+      missingOrCurrentFile,
+      selected && inArray(source_id, selected.map(row => row.source_id)),
+      scope.file_ids && inArray(file_id, scope.file_ids),
+    ))
+    .orderBy(source_id, desc(parsed_at), desc(id));
+  const source_by_document: Record<string, string> = Object.fromEntries((selected ?? []).map(row => [row.id, row.source_id]));
+  return { headers, source_by_document };
+}
+
+/** Freeze current block text and provenance in the source editor's reading order. */
+export async function currentExtractionDocuments(document_ids?: string[]) {
+  const { headers, source_by_document } = await currentSourceParses({ document_ids });
+  const documents: ParsedDocumentRecord[] = [];
+  const listBlocks = inEvaluationIsolation() ? listCurrentSourceBlocks : listSourceBlocks;
+  for (const header of headers) {
+    const blocks = (await listBlocks(header.source_id)).map(({ id, source_id, heading, text, location }) =>
+      ({ id, source_id, heading, text, location }));
+    if (blocks.length) documents.push({ ...header, blocks, quality: qualityOf(blocks) });
+  }
+  return { documents, source_by_document };
+}
+
+/** Hold the same row locks as the source editor and recheck the exact documents supplied to the model. */
+export async function lockCurrentExtractionDocuments(documents: ParsedDocumentRecord[]): Promise<void> {
+  if (!documents.length) return;
+  await db().select({ id: iegp.sources.id }).from(iegp.sources)
+    .where(inArray(iegp.sources.id, documents.map(doc => doc.source_id)))
+    .orderBy(iegp.sources.id).for("update");
+  const current = await currentExtractionDocuments(documents.map(doc => doc.id));
+  const byId = new Map(current.documents.map(doc => [doc.id, doc]));
+  for (const frozen of documents) {
+    const live = byId.get(frozen.id);
+    if (!live || live.blocks.length !== frozen.blocks.length || live.blocks.some((block, index) => {
+      const before = frozen.blocks[index]!;
+      return block.id !== before.id || block.text !== before.text || block.heading !== before.heading || block.location !== before.location;
+    })) {
+      throw new TrustedApplicationError("The source changed during extraction. Rerun extraction using the current document.");
+    }
+  }
+}
+
+/** Scope a frozen evaluation case using only its snapshot, including older snapshots with no aliases. */
+export function selectedExtractionDocuments(
+  facts: { documents: ParsedDocumentRecord[]; source_by_document?: Record<string, string> },
+  ids?: string[],
+) {
+  if (!ids) return facts.documents;
+  const documentIds = new Set(ids);
+  const sourceIds = new Set(ids.map(id => facts.source_by_document?.[id]));
+  return facts.documents.filter(doc => documentIds.has(doc.id) || sourceIds.has(doc.source_id));
 }

@@ -6,7 +6,10 @@ import { buildClientDemoWorkspace } from "@/lib/iegp/blank";
 import * as store from "@/lib/iegp/store";
 import * as database from "@/modules/kernel/db";
 import type { ModuleContext } from "@/modules/kernel/contracts";
+import * as parsed from "@/modules/stages/s1-parse/module";
 import type { ParsedDocumentRecord } from "@/modules/stages/s1-parse/module";
+import * as suggestions from "@/modules/stages/s3-tactic-extract/suggestions";
+import * as relationships from "@/lib/iegp/relationship-change";
 import { gapExtractModule } from "@/modules/stages/s2-gap-extract/module";
 import { tacticExtractModule } from "@/modules/stages/s3-tactic-extract/module";
 import * as placements from "@/modules/stages/s8-prioritization/module";
@@ -125,7 +128,14 @@ describe("KAN-263 extraction capture and reset replay", () => {
   it.each(["S2", "S3"] as const)("%s replays all extraction roles and supplies real block IDs to persistence", async stage => {
     vi.stubEnv("SYNAPSE_TEST_STUB_LLM", "0");
     const insert = vi.fn().mockResolvedValue(undefined);
-    vi.spyOn(database, "db").mockReturnValue({ insert: () => ({ values: insert }) } as never);
+    vi.spyOn(database, "db").mockReturnValue({
+      insert: () => ({ values: insert }),
+      execute: vi.fn().mockResolvedValue(undefined),
+    } as never);
+    vi.spyOn(parsed, "lockCurrentExtractionDocuments").mockResolvedValue(undefined);
+    vi.spyOn(relationships, "lockRelationships").mockResolvedValue(undefined);
+    vi.spyOn(store, "loadState").mockResolvedValue(state);
+    vi.spyOn(suggestions, "recordedTacticEvidence").mockResolvedValue(new Map());
     vi.spyOn(placements, "validatedPlacementGapIds").mockResolvedValue([]);
     const commit = vi.spyOn(store, "commitExtractedRecords").mockResolvedValue({
       need_ids: [], gap_ids: [], merged_gap_ids: [], gap_id_by_row: {}, suggestion_id_by_row: {},

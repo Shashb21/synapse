@@ -1,10 +1,12 @@
 import { resolveSourceCitation, sourceContextSchema } from "@/lib/ingest/source-citation";
+import { SOURCE_FILES_DDL } from "@/modules/stages/s0-upload/schema";
 import { PARSED_DOCUMENTS_DDL } from "@/modules/stages/s1-parse/schema";
 import { stageWrite } from "@/modules/kernel/stage-publication";
 import { quotedRepair, repairText, repairUserMessage, type RepairMessage } from "@/modules/kernel/repair-guidance";
 import { extractionSections, promptBlockId, quotedBlock, reconcileSections, proposeSections, reviseSection, sourceBlockId, usesExtractionHandles, type ExtractionSection } from "../extraction-sections";
 import { sourcesForStage, goldMetaForSource } from "@/modules/eval-gold/velmara-curated";
-import { desc } from "drizzle-orm";
+import { desc, inArray, sql } from "drizzle-orm";
+import { tactics } from "@/lib/iegp/schema";
 import { z } from "zod";
 import { db, ensurePlatformSchema } from "@/modules/kernel/db";
 import { newId, nowIso } from "@/modules/kernel/ids";
@@ -30,11 +32,13 @@ import {
   type TacticType,
 } from "@/lib/iegp/enums";
 import { tacticVersion, expansionScopeSchema } from "@/lib/iegp/tactic-expansions";
-import { createTacticSuggestion, separateTacticOptionSchema } from "./suggestions";
+import { matchingSourceQuestions, reclassifiedFindings, scopeSourceFinding, sourceFindingKey } from "@/lib/ingest/source-findings";
+import { createTacticSuggestion, recordedTacticEvidence, separateTacticOptionSchema } from "./suggestions";
 import type { ExpansionScope, SeparateTacticOption, Tactic } from "@/lib/iegp/types";
-import { commitExtractedRecords, readStageState } from "@/lib/iegp/store";
+import { lockRelationships } from "@/lib/iegp/relationship-change";
+import { commitExtractedRecords, loadState, readStageState, withExtractionCommit } from "@/lib/iegp/store";
 import { extractCandidateTactics } from "@/lib/iegp/engine";
-import { listExtractionDocuments, listParsedDocuments, type ParsedDocumentRecord } from "@/modules/stages/s1-parse/module";
+import { lockCurrentExtractionDocuments, currentExtractionDocuments, selectedExtractionDocuments, listParsedDocuments, type ParsedDocumentRecord } from "@/modules/stages/s1-parse/module";
 import { validateQuoteAgainstBlock } from "@/lib/ingest/quote-validator";
 import { TACTIC_CANDIDATES_DDL, TACTIC_BLOCK_DDL, TACTIC_CANDIDATES_DUPLICATE_DDL, TACTIC_MATCHING_DDL, tacticCandidates } from "./schema";
 import { plural } from "@/lib/plural";
@@ -593,14 +597,14 @@ export const tacticExtractModule: SynapseModule<TacticExtractInput, TacticExtrac
   },
   inputSchema,
   outputSchema,
-  migrations: [PARSED_DOCUMENTS_DDL, TACTIC_CANDIDATES_DDL, TACTIC_BLOCK_DDL, TACTIC_CANDIDATES_DUPLICATE_DDL, ...TACTIC_MATCHING_DDL.split(";").filter(s => s.trim())],
+  migrations: [SOURCE_FILES_DDL, PARSED_DOCUMENTS_DDL, TACTIC_CANDIDATES_DDL, TACTIC_BLOCK_DDL, TACTIC_CANDIDATES_DUPLICATE_DDL, ...TACTIC_MATCHING_DDL.split(";").filter(s => s.trim())],
   freeze: freezeFacts,
   async run(input, ctx) {
     requireLlm(ctx, "Tactic extraction");
     const frozen = ctx.replay?.facts as Awaited<ReturnType<typeof freezeFacts>> | undefined;
     const sourceFacts = frozen ?? await freezeFacts(input);
     const state = sourceFacts.state;
-    const documents = input.document_ids?.length ? sourceFacts.documents.filter(document => input.document_ids!.includes(document.id)) : sourceFacts.documents;
+    const documents = selectedExtractionDocuments(sourceFacts, input.document_ids);
     if (documents.length === 0) {
       return {
         output: {
@@ -804,52 +808,86 @@ export const tacticExtractModule: SynapseModule<TacticExtractInput, TacticExtrac
       created_at: nowIso(),
     }));
     const committed_tactic_ids: string[] = [];
-    await stageWrite(ctx, async () => {
+    await stageWrite(ctx, () => withExtractionCommit("S3", async () => {
       if (rows.length > 0) await db().insert(tacticCandidates).values(rows);
-      if (!ctx.replay?.evaluation && !input.dry_run) {
-        for (const document of documents) {
-          const fromDocument = accepted.filter((candidate) => candidate.document_id === document.id && candidate.match !== "overlaps");
-          if (fromDocument.length === 0) continue;
-          const source = state.sources.find((row) => row.id === document.source_id);
-          const result = await ctx.run.step(`commit:${document.id}`, () =>
-            commitExtractedRecords({
-              source_id: document.source_id,
-              require_grounded_sources: true,
-              title: source?.title ?? document.source_id,
-              stakeholder_function: source?.stakeholder_function ?? ctx.actor.function,
-              actor_name: ctx.actor.name,
-              actor_function: ctx.actor.function,
-              needs: [],
-              gaps: [],
-              tactics: fromDocument.map((candidate) => ({
-                id: candidate.id,
-                name: candidate.name,
-                type: candidate.type,
-                status: candidate.status,
-                evidence_question: candidate.evidence_question,
-                source_id: candidate.source_id,
-                source_quote: candidate.source_quote,
-                block_id: candidate.block_id,
-                source_context: candidate.source_context,
-                duplicate_of: candidate.duplicate_of,
-              })),
-              apply_mappings: false,
-            }),
-          );
-          committed_tactic_ids.push(...result.tactic_ids);
-        }
+      if (input.dry_run) return;
+      // Human decisions take source then tactic. Join their lock before taking either row.
+      await lockRelationships();
+      // Match S4 and setup writers that take gap membership before tactics and sources.
+      await db().execute(sql`LOCK TABLE gaps IN ROW EXCLUSIVE MODE`);
+      const targetIds = [...new Set(accepted.flatMap(candidate => candidate.target_tactic_id ? [candidate.target_tactic_id] : []))];
+      if (targetIds.length) {
+        await db().select({ id: tactics.id }).from(tactics)
+          .where(inArray(tactics.id, targetIds)).orderBy(tactics.id).for("update");
+      }
+      await lockCurrentExtractionDocuments(documents);
+      const recorded = await recordedTacticEvidence(documents.map(doc => doc.source_id), (await loadState()).tactics, accepted);
+      const semanticKey = (candidate: TacticCandidate) => sourceFindingKey(
+        candidate.source_id, candidate.source_quote, candidate.type, candidate.evidence_question, candidate.name,
+      );
+      const keyOf = (candidate: TacticCandidate) => scopeSourceFinding(semanticKey(candidate), candidate.block_id);
+      // A recognised library tactic can have a paraphrased title. Only its own
+      // recorded references can disambiguate that verdict on the same passage.
+      const represented: string[] = [];
+      const pending = accepted.filter(candidate => {
+        const target = candidate.target_tactic_id;
+        if (candidate.match !== "same" || !target) return true;
+        const owned = [...recorded].filter(([, entry]) => entry.owners.has(target)).map(([key]) => key);
+        const question = scopeSourceFinding(sourceFindingKey(candidate.source_id, candidate.source_quote, candidate.type, candidate.evidence_question), candidate.block_id);
+        const matches = matchingSourceQuestions(question, owned);
+        represented.push(...matches);
+        return !matches.length;
+      });
+      const batchKeys = [...represented, ...pending.map(keyOf)];
+      const reclassified = reclassifiedFindings(batchKeys, recorded.keys(), key => recorded.get(key)!.labels);
+      const representedPriorKeys = new Set(batchKeys.map(key => reclassified.get(key) ?? key).filter(key => recorded.has(key)));
+      const claimed = new Set(recorded.keys());
+      const unrecorded = pending.filter(candidate => {
+        const key = keyOf(candidate);
+        if (claimed.has(key) || reclassified.has(key)) return false;
+        claimed.add(key);
+        return true;
+      });
+      for (const document of documents) {
+        const fromDocument = unrecorded.filter((candidate) => candidate.document_id === document.id && candidate.match !== "overlaps");
+        if (fromDocument.length === 0) continue;
+        const source = state.sources.find((row) => row.id === document.source_id);
+        const result = await ctx.run.step(`commit:${document.id}`, () =>
+          commitExtractedRecords({
+            source_id: document.source_id,
+            require_grounded_sources: true,
+            title: source?.title ?? document.source_id,
+            stakeholder_function: source?.stakeholder_function ?? ctx.actor.function,
+            actor_name: ctx.actor.name,
+            actor_function: ctx.actor.function,
+            needs: [],
+            gaps: [],
+            tactics: fromDocument.map((candidate) => ({
+              id: candidate.id,
+              name: candidate.name,
+              type: candidate.type,
+              status: candidate.status,
+              evidence_question: candidate.evidence_question,
+              source_id: candidate.source_id,
+              source_quote: candidate.source_quote,
+              block_id: candidate.block_id,
+              source_context: candidate.source_context,
+              duplicate_of: candidate.duplicate_of,
+              finding_key: semanticKey(candidate),
+            })),
+            apply_mappings: false,
+          }),
+        );
+        committed_tactic_ids.push(...result.tactic_ids);
       }
 
-      if (!ctx.replay?.evaluation && !input.dry_run) {
-        for (const candidate of accepted.filter(c => c.match === "overlaps")) {
-          const parent = state.tactics.find(t => t.id === candidate.target_tactic_id)!;
-          await createTacticSuggestion({require_grounded_source: true, run_id: ctx.run.id, document_id: candidate.document_id, source_id: candidate.source_id, source_quote: candidate.source_quote,
-            block_id: candidate.block_id, source_context: candidate.source_context,
-            target_tactic_id: parent.id, expected_tactic_version: tacticVersion(parent), shared_scope: candidate.shared_scope!, new_scope: candidate.new_scope!, expansion: candidate.expansion!, separate: candidate.separate!});
-        }
-
+      for (const candidate of unrecorded.filter(c => c.match === "overlaps")) {
+        const parent = state.tactics.find(t => t.id === candidate.target_tactic_id)!;
+        await createTacticSuggestion({require_grounded_source: true, finding_key: semanticKey(candidate), run_id: ctx.run.id, document_id: candidate.document_id, source_id: candidate.source_id, source_quote: candidate.source_quote,
+          block_id: candidate.block_id, source_context: candidate.source_context,
+          target_tactic_id: parent.id, expected_tactic_version: tacticVersion(parent), shared_scope: candidate.shared_scope!, new_scope: candidate.new_scope!, expansion: candidate.expansion!, separate: candidate.separate!}, representedPriorKeys);
       }
-    });
+    }));
 
     const toOut = (item: JudgedCandidate<TacticCandidate>) => ({
       id: item.candidate.id,
@@ -938,5 +976,5 @@ export async function listTacticCandidates(limit = 200) {
 
 /** Freeze the current source editor blocks while preserving each selected parse ID. */
 async function freezeFacts(input: z.infer<typeof inputSchema>) {
-  return { documents: await listExtractionDocuments(input.document_ids), state: await readStageState() };
+  return { ...await currentExtractionDocuments(input.document_ids), state: await readStageState() };
 }
