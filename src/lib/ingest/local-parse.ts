@@ -24,9 +24,14 @@ function decodeXml(s: string): string {
     });
 }
 
+/** Match paragraphs with a closing tag. Empty self-closing tags carry no text. */
+function paragraphMatches(xml: string, namespace: "a" | "w") {
+  const paragraph = new RegExp(`<${namespace}:p(?=[\\s>])[^>]*(?<!/)>([\\s\\S]*?)</${namespace}:p>`, "g");
+  return xml.matchAll(paragraph);
+}
+
 function paragraphsIn(xml: string, namespace: "a" | "w"): string[] {
-  const paragraph = new RegExp(`<${namespace}:p\\b[^>]*>([\\s\\S]*?)</${namespace}:p>`, "g");
-  return [...xml.matchAll(paragraph)]
+  return [...paragraphMatches(xml, namespace)]
     .map((match) => paragraphText(match[1] ?? "", namespace).trim())
     .filter(Boolean);
 }
@@ -327,42 +332,37 @@ async function parseDocx(buffer: Buffer): Promise<OfficeExtraction> {
   const blocks: OfficeExtraction["blocks"] = [];
   const warnings: string[] = [];
   let paragraphIndex = 0;
-  let tableIndex = 0;
-  const tables = wordTableRanges(body);
-  const contents = [
-    ...tables.map((table) => ({ index: table.start, value: table.xml, table: true })),
-    ...[...body.matchAll(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g)]
-      .filter((paragraph) => !tables.some((table) => (paragraph.index ?? 0) >= table.start && (paragraph.index ?? 0) < table.end))
-      .map((paragraph) => ({ index: paragraph.index ?? 0, value: paragraph[0], table: false })),
-  ].sort((left, right) => left.index - right.index);
-  for (const content of contents) {
-    const value = content.value;
-    if (content.table) {
-      tableIndex += 1;
-      if ((value.match(/<w:tbl(?=[\s/>])/g) ?? []).length > 1) {
-        warnings.push(`nested Word table in Table ${tableIndex}; text was preserved with provenance uncertain`);
-        paragraphsIn(value, "w").forEach((text) => blocks.push({
-          location: { kind: "section", ref: `Table ${tableIndex}, nested table (provenance uncertain)` },
-          heading: `Table ${tableIndex}`,
-          text,
-          kind: "table_cell",
-        }));
-        continue;
-      }
-      const cells = officeTableBlocks(value, "w", tableIndex, { kind: "section", ref: `Table ${tableIndex}` });
-      for (const cell of cells) blocks.push(cell);
+  const appendParagraphs = (section: string) => {
+    for (const [, contents] of paragraphMatches(section, "w")) {
+      const text = paragraphText(contents ?? "", "w").trim();
+      if (!text) continue;
+      const style = /<w:pStyle\b[^>]*\bw:val=["']([^"']+)["']/.exec(contents ?? "")?.[1] ?? "";
+      const heading = /^heading\d*$/i.test(style.replace(/\s/g, "")) ? text : undefined;
+      const block = officeBlock(text, { kind: "section", ref: `Paragraph ${paragraphIndex + 1}` }, paragraphIndex, heading);
+      blocks.push(heading && paragraphIndex !== 0 ? { ...block, kind: "heading" } : block);
+      paragraphIndex += 1;
+    }
+  };
+
+  let cursor = 0;
+  for (const [index, table] of wordTableRanges(body).entries()) {
+    appendParagraphs(body.slice(cursor, table.start));
+    cursor = table.end;
+    const tableIndex = index + 1;
+    if ((table.xml.match(/<w:tbl(?=[\s/>])/g) ?? []).length > 1) {
+      warnings.push(`nested Word table in Table ${tableIndex}; text was preserved with provenance uncertain`);
+      paragraphsIn(table.xml, "w").forEach((text) => blocks.push({
+        location: { kind: "section", ref: `Table ${tableIndex}, nested table (provenance uncertain)` },
+        heading: `Table ${tableIndex}`,
+        text,
+        kind: "table_cell",
+      }));
       continue;
     }
-    const text = paragraphsIn(value, "w")[0];
-    if (!text) continue;
-    const style = /<w:pStyle\b[^>]*\bw:val=["']([^"']+)["']/.exec(value)?.[1] ?? "";
-    const heading = /^heading\d*$/i.test(style.replace(/\s/g, "")) ? text : undefined;
-    blocks.push({
-      ...officeBlock(text, { kind: "section", ref: `Paragraph ${paragraphIndex + 1}` }, paragraphIndex, heading),
-      kind: heading && paragraphIndex !== 0 ? "heading" : paragraphIndex === 0 ? "title" : text.length > 140 ? "paragraph" : "bullet",
-    });
-    paragraphIndex += 1;
+    const cells = officeTableBlocks(table.xml, "w", tableIndex, { kind: "section", ref: `Table ${tableIndex}` });
+    for (const cell of cells) blocks.push(cell);
   }
+  appendParagraphs(body.slice(cursor));
   if (/<w:(?:drawing|object|pict|altChunk)\b/i.test(xml)) {
     warnings.push("non-text Word objects were not extracted; review drawings, embedded objects, or image-only content");
   }

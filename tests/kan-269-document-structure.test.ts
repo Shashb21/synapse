@@ -174,6 +174,20 @@ describe("KAN-269 document structure extraction", () => {
     expect(document.extraction_warnings).toEqual([expect.stringMatching(/Slide 1.*missing|Slide 1.*could not be read/i)]);
   });
 
+  it("preserves a Word paragraph after a table with an empty final cell", async () => {
+    const buffer = await officeZip({
+      "word/document.xml": '<w:document><w:body><w:p><w:r><w:t>Before the table</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Table value</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/><w:p><w:r><w:t>After the table</w:t></w:r></w:p></w:body></w:document>',
+    });
+
+    const document = await parseLocalDocument({ filename: "empty-cell.docx", buffer });
+
+    expect(document.blocks.map((block) => [block.location.ref, block.text])).toEqual([
+      ["Paragraph 1", "Before the table"],
+      ["Table 1, row 1, column 1", "Table value"],
+      ["Paragraph 2", "After the table"],
+    ]);
+  });
+
   it("preserves nested Word table text without assigning outer-table headers", async () => {
     const buffer = await officeZip({
       "word/document.xml": '<w:document><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Outer header</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Outer before</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner value</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>Outer after</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
