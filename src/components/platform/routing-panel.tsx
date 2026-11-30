@@ -67,12 +67,12 @@ export function RoutingPanel({
         <h2 id="routing" className="text-base font-semibold text-foreground">
           Per-stage routing
         </h2>
-        <p className="mt-1 text-[12px] text-muted-foreground">
+        <p className="mt-1 text-callout text-muted-foreground">
           Choose the provider and model for each AI stage. A provider needs a server API key;
           if neither it nor a fallback is available, the run stops and links back here.
         </p>
-        {!aiKnown || ai === null ? <p className="mt-1 text-[12px] text-muted-foreground">Master AI state unavailable; whether saved routes are in use is unknown. Confirmed routes can still be edited.</p> : ai ? null : (
-          <p className="mt-1 text-[12px] text-[var(--unknown-foreground)]" data-testid="routing-ai-off">
+        {!aiKnown || ai === null ? <p className="mt-1 text-callout text-muted-foreground">Master AI state unavailable; whether saved routes are in use is unknown. Confirmed routes can still be edited.</p> : ai ? null : (
+          <p className="mt-1 text-callout text-[var(--unknown-foreground)]" data-testid="routing-ai-off">
             AI is off, so these routes are not used. You can still edit them; they take effect when
             an admin turns AI back on.
           </p>
@@ -224,20 +224,20 @@ function StageRouteCard({
     <article className="grid min-w-0 content-start gap-3 border border-border bg-card p-3 rounded-lg">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
-          <h3 className="text-[12px] font-semibold text-foreground">{route.stage_title.startsWith(`${route.stage} · `) ? route.stage_title.slice(route.stage.length + 3) : route.stage_title}</h3>
-          <p className="mt-0.5 text-[11px] text-muted-foreground">{route.stage}</p>
-          {route.agentic || route.wiring_available === false ? <p className="mt-0.5 break-all text-[11px] text-muted-foreground">
+          <h3 className="text-callout font-semibold text-foreground">{route.stage_title.startsWith(`${route.stage} · `) ? route.stage_title.slice(route.stage.length + 3) : route.stage_title}</h3>
+          <p className="mt-0.5 text-caption text-muted-foreground">{route.stage}</p>
+          {route.agentic || route.wiring_available === false ? <p className="mt-0.5 break-all text-caption text-muted-foreground">
             {route.wiring_available === false ? "Module configuration unavailable. Retry before changing the active implementation." : route.module_id ?? "no module registered"}
             {route.agentic && route.module_version ? ` · v${route.module_version}` : ""}
           </p> : null}
         </div>
-        <Badge variant="outline" className="text-[10px]">
+        <Badge variant="outline" className="text-caption">
           {route.agentic ? "Uses AI" : "Does not use AI"}
         </Badge>
       </div>
 
       {route.agentic && route.config_available === false ? <p className="text-sm text-[var(--unknown-foreground)]">Saved route unavailable. Retry configuration before saving this stage. Existing unsaved edits are kept.</p> : null}
-      {route.agentic ? <p className="break-words text-[12px] text-muted-foreground">
+      {route.agentic ? <p className="break-words text-callout text-muted-foreground">
         {route.resolution_state === "unavailable"
           ? "Route preview unavailable. Retry configuration to confirm which provider can run this stage."
           : <>{route.resolved_label ? <>Resolves to <span className="text-foreground">{route.resolved_label}</span>. </> : null}{route.resolution_state === "fallback" ? "The preferred provider is unavailable. Check its credentials and model here before restoring it." : route.resolution_state === "no_provider" ? "No provider is ready. Add a provider credential and select a compatible model here." : route.resolution_state === "off" ? "AI is off for this task. Enable it here when you are ready to use AI." : null}</>}
@@ -245,7 +245,7 @@ function StageRouteCard({
 
       {route.agentic ? (
         <div className="grid min-w-0 gap-3 sm:grid-cols-2" onChange={clearFeedback}>
-          <label className="grid gap-1 text-[11px] text-muted-foreground">
+          <label className="grid gap-1 text-caption text-muted-foreground">
             Provider
             <select
               className="h-11 w-full min-w-0 rounded-lg border border-input bg-card px-2 text-base text-foreground focus-visible:outline-2 focus-visible:outline-ring sm:text-sm"
@@ -267,7 +267,7 @@ function StageRouteCard({
               ))}
             </select>
           </label>
-          <label className="grid gap-1 text-[11px] text-muted-foreground">
+          <label className="grid gap-1 text-caption text-muted-foreground">
             Model
             <select
               className="h-11 w-full min-w-0 rounded-lg border border-input bg-card px-2 text-base text-foreground focus-visible:outline-2 focus-visible:outline-ring sm:text-sm"
@@ -284,12 +284,12 @@ function StageRouteCard({
               ))}
             </select>
           </label>
-          {invalidPrimary || invalidModel ? <p role="alert" className="text-[12px] text-destructive sm:col-span-2">{invalidPrimary ? "Unknown or disallowed provider. Choose an available provider." : "Saved model is unavailable for this provider. Choose an available model."}</p> : null}
-          {backupIssues.some(Boolean) ? <p role="alert" className="text-[12px] text-destructive sm:col-span-2">Backup configuration needs correction. Open Advanced routing settings to review and remove invalid entries before saving.</p> : null}
+          {invalidPrimary || invalidModel ? <p role="alert" className="text-callout text-destructive sm:col-span-2">{invalidPrimary ? "Unknown or disallowed provider. Choose an available provider." : "Saved model is unavailable for this provider. Choose an available model."}</p> : null}
+          {backupIssues.some(Boolean) ? <p role="alert" className="text-callout text-destructive sm:col-span-2">Backup configuration needs correction. Open Advanced routing settings to review and remove invalid entries before saving.</p> : null}
           <details className="min-w-0 sm:col-span-2">
             <summary className="min-h-11 cursor-pointer py-3 text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring">Advanced routing settings</summary>
             <div className="grid gap-3 sm:grid-cols-2">
-              <label className="grid gap-1 text-[11px] text-muted-foreground">
+              <label className="grid gap-1 text-caption text-muted-foreground">
                 Temperature (0 to 2)
                 <Input
                   value={temperature}
@@ -301,7 +301,7 @@ function StageRouteCard({
                 <span>Answer variation: lower values give more consistent answers; higher values allow more variation. Blank keeps the current value.</span>
                 {provider?.temperature_unsupported_models?.includes(model) ? <span>This model does not accept temperature; the adapter omits it from requests. The saved value is kept for other models.</span> : null}
               </label>
-              <label className="grid gap-1 text-[11px] text-muted-foreground">
+              <label className="grid gap-1 text-caption text-muted-foreground">
                 Maximum response tokens (1 to 200,000)
                 <Input
                   value={maxTokens}
@@ -311,11 +311,11 @@ function StageRouteCard({
                   onChange={(event) => setMaxTokens(event.target.value)}
                 />
               </label>
-              <p className="text-[11px] text-muted-foreground sm:col-span-2">Output limit: tokens are small pieces of text, not words. Some models also count reasoning toward this limit. Provider limits may be lower; a stage may request its own output budget. Blank keeps the current value.</p>
+              <p className="text-caption text-muted-foreground sm:col-span-2">Output limit: tokens are small pieces of text, not words. Some models also count reasoning toward this limit. Provider limits may be lower; a stage may request its own output budget. Blank keeps the current value.</p>
               <fieldset className="grid min-w-0 gap-2 sm:col-span-2">
                 <legend className="text-sm font-medium text-foreground">Backup providers, in order</legend>
-                <p className="text-[12px] text-muted-foreground">The first available provider is used, in this order, with its default model. Each provider needs a server API key.</p>
-                {fallbacks.length === 0 ? <p className="text-[12px] text-muted-foreground">No backup provider; the stage fails if the chosen provider cannot run</p> : null}
+                <p className="text-callout text-muted-foreground">The first available provider is used, in this order, with its default model. Each provider needs a server API key.</p>
+                {fallbacks.length === 0 ? <p className="text-callout text-muted-foreground">No backup provider; the stage fails if the chosen provider cannot run</p> : null}
                 <ol className="grid min-w-0 gap-2">
                   {fallbacks.map((id, index) => {
                     const label = allowedProviders.find(candidate => candidate.id === id)?.label ?? id;
@@ -326,11 +326,11 @@ function StageRouteCard({
                         <Button size="sm" variant="outline" className="min-h-11" aria-label={`Move backup ${index + 1}: ${label} down`} disabled={!canRoute || pending || index === fallbacks.length - 1} onClick={() => moveBackup(index, 1)}>Move down</Button>
                         <Button size="sm" variant="outline" className="min-h-11" aria-label={`Remove backup ${index + 1}: ${label}`} disabled={!canRoute || pending} onClick={() => { setFallbacks(fallbacks.filter((_, position) => position !== index)); clearFeedback(); }}>Remove</Button>
                       </div>
-                      {backupIssues[index] ? <p role="alert" className="break-words text-[12px] text-destructive">{backupIssues[index]}</p> : null}
+                      {backupIssues[index] ? <p role="alert" className="break-words text-callout text-destructive">{backupIssues[index]}</p> : null}
                     </li>;
                   })}
                 </ol>
-                <label className="grid min-w-0 gap-1 text-[11px] text-muted-foreground">
+                <label className="grid min-w-0 gap-1 text-caption text-muted-foreground">
                   Backup provider to add
                   <select aria-label="Backup provider to add" value={selectedBackup} disabled={!canRoute || pending || availableBackups.length === 0} className="h-11 w-full min-w-0 rounded-lg border border-input bg-card px-2 text-base text-foreground focus-visible:outline-2 focus-visible:outline-ring sm:text-sm" onChange={event => setBackupToAdd(event.target.value)}>
                     <option value="">{availableBackups.length ? "Choose a provider" : "No more providers available"}</option>
@@ -343,13 +343,13 @@ function StageRouteCard({
           </details>
         </div>
       ) : (
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-caption text-muted-foreground">
           This stage does not call a model, so it has no route to configure.
         </p>
       )}
 
       {route.available_modules.length > 1 ? (
-        <label className="grid gap-1 text-[11px] text-muted-foreground">
+        <label className="grid gap-1 text-caption text-muted-foreground">
           Active implementation
           <select
             className="h-11 w-full min-w-0 rounded-lg border border-input bg-card px-2 text-base text-foreground focus-visible:outline-2 focus-visible:outline-ring sm:text-sm"
@@ -367,7 +367,7 @@ function StageRouteCard({
         </label>
       ) : null}
 
-      {route.agentic ? <p data-testid="route-credential-readiness" className="break-words text-[12px] text-muted-foreground">{readiness}</p> : null}
+      {route.agentic ? <p data-testid="route-credential-readiness" className="break-words text-callout text-muted-foreground">{readiness}</p> : null}
       <div className="flex flex-wrap items-center gap-2">
         {route.agentic ? (
           <Button className="min-h-11" size="sm" variant="outline" disabled={!canRoute || pending || invalidRoute} onClick={() => void save()}>
@@ -375,7 +375,7 @@ function StageRouteCard({
             Save route
           </Button>
         ) : null}
-        {route.agentic || saved || pending ? <span role="status" className="text-[12px] text-muted-foreground">
+        {route.agentic || saved || pending ? <span role="status" className="text-callout text-muted-foreground">
           {saved ? `${saved}${saved === "Saved preferences." ? ` ${readiness}` : ""}` : (pending ? "Saving…" : route.config_available === false ? "Saved route unavailable" : `Last set by ${route.updated_by}`)}
         </span> : null}
 

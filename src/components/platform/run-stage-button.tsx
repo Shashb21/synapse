@@ -137,7 +137,7 @@ function StageButton({
           ) : null}
         </p>
       ) : result?.summary ? (
-        <p className="text-[11px] text-muted-foreground">
+        <p className="text-caption text-muted-foreground">
           {result.summary}
           {result.execution_source === "demo_replay" ? " · Recorded Velmara demo" : result.mode ? ` · ${result.mode === "llm" ? "LLM route" : "no model call"}` : ""}
         </p>

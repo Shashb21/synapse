@@ -115,7 +115,7 @@ export function ExportImageButton({
         Export PNG
       </Button>
       {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
-      {disabledReason ? <p className="text-[11px] text-muted-foreground">{disabledReason}</p> : null}
+      {disabledReason ? <p className="text-caption text-muted-foreground">{disabledReason}</p> : null}
     </div>
   );
 }

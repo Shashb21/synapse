@@ -98,12 +98,12 @@ export function ProviderPanel({
           <h2 id="providers" className="text-base font-semibold text-foreground">
             LLM providers
           </h2>
-          <p className="mt-1 text-[12px] text-muted-foreground">
+          <p className="mt-1 text-callout text-muted-foreground">
             Each provider uses an API key set in the server environment (.env.local or your host&apos;s
             settings). Keys are never shown or entered here.
           </p>
-          {!aiKnown || ai === null ? <p className="mt-1 text-[12px] text-muted-foreground">Master switch status unavailable; provider use is unknown.</p> : ai ? null : (
-            <p className="mt-1 text-[12px] text-[var(--unknown-foreground)]" data-testid="providers-ai-off">
+          {!aiKnown || ai === null ? <p className="mt-1 text-callout text-muted-foreground">Master switch status unavailable; provider use is unknown.</p> : ai ? null : (
+            <p className="mt-1 text-callout text-[var(--unknown-foreground)]" data-testid="providers-ai-off">
               AI is off, so no provider is called. Keys stay in place for when AI is turned back on.
             </p>
           )}
@@ -112,7 +112,7 @@ export function ProviderPanel({
         {canRoute ? (
           <div className="grid justify-items-end gap-1">
             <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Route every stage to">
-              <span className="text-[11px] text-muted-foreground">Route every stage to</span>
+              <span className="text-caption text-muted-foreground">Route every stage to</span>
               {[
                 { connection: primary, id: defaults.primary, fallback: "Grok", key: "switch-primary" },
                 { connection: alternate, id: defaults.alternate, fallback: "Claude", key: "switch-alternate" },
@@ -141,15 +141,15 @@ export function ProviderPanel({
                 );
               })}
             </div>
-            <p className="text-[11px] text-muted-foreground" data-testid="providers-routed-to">
+            <p className="text-caption text-muted-foreground" data-testid="providers-routed-to">
               {!routingKnown ? "Routing configuration unavailable." : !routesAvailable ? "Saved routes unavailable. Retry configuration before replacing every route." : routedTo
                 ? `Every stage routes to ${connections.find((connection) => connection.provider_id === routedTo)?.label ?? routedTo}.`
                 : "Stages use a mix of providers. See Routing below."}
             </p>
-            <p className="max-w-xl text-[11px] text-muted-foreground" data-testid="bulk-credential-readiness">
+            <p className="max-w-xl text-caption text-muted-foreground" data-testid="bulk-credential-readiness">
               Key presence only; provider access, quota and connectivity are unverified. You can save routes for later.
             </p>
-            <ul className="max-w-xl space-y-1 text-[11px] text-muted-foreground" aria-label="Bulk route credential readiness">
+            <ul className="max-w-xl space-y-1 text-caption text-muted-foreground" aria-label="Bulk route credential readiness">
               {[primary, alternate].filter(connection => connection !== undefined).map(connection => <li key={connection.provider_id}>{connection.label}: {bulkReadiness(connection.provider_id)}</li>)}
             </ul>
           </div>
@@ -157,7 +157,7 @@ export function ProviderPanel({
       </div>
 
       {notice ? (
-        <p role="status" className="text-[12px] text-[var(--known-foreground)]">
+        <p role="status" className="text-callout text-[var(--known-foreground)]">
           {notice.text} {bulkReadiness(notice.providerId)}
         </p>
       ) : null}
@@ -181,16 +181,16 @@ export function ProviderPanel({
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <h3 className="break-words text-sm font-semibold text-foreground">{connection.label}</h3>
                     {routingKnown && routesAvailable && routedTo === connection.provider_id ? (
-                      <Badge className="text-[10px]" data-testid="provider-routing-every-stage">
+                      <Badge className="text-caption" data-testid="provider-routing-every-stage">
                         Routing every stage
                       </Badge>
                     ) : null}
                     {connection.tier === "default" ? (
-                      <Badge variant="outline" className="border-[var(--chart-1)]/50 text-[10px]">
+                      <Badge variant="outline" className="border-[var(--chart-1)]/50 text-caption">
                         Default route
                       </Badge>
                     ) : connection.tier === "alternate" ? (
-                      <Badge variant="outline" className="border-[var(--chart-3)]/50 text-[10px]">
+                      <Badge variant="outline" className="border-[var(--chart-3)]/50 text-caption">
                         One-click alternate
                       </Badge>
                     ) : null}

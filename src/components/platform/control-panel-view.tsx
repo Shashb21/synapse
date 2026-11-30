@@ -60,8 +60,8 @@ export async function ControlPanelView({ params }: { params: ControlPanelSearchP
   });
 
   return <>
-    {params.signed_in ? <p className="mb-4 border border-[var(--known)]/40 bg-card p-2 text-[12px] text-foreground rounded-lg">Signed in as {params.signed_in}.</p> : null}
-    {params.sign_in_error ? <p className="mb-4 border border-destructive/40 bg-card p-2 text-[12px] text-destructive rounded-lg">Sign-in failed. Please try signing in again.</p> : null}
+    {params.signed_in ? <p className="mb-4 border border-[var(--known)]/40 bg-card p-2 text-callout text-foreground rounded-lg">Signed in as {params.signed_in}.</p> : null}
+    {params.sign_in_error ? <p className="mb-4 border border-destructive/40 bg-card p-2 text-callout text-destructive rounded-lg">Sign-in failed. Please try signing in again.</p> : null}
     <div className="control-panel grid min-w-0 gap-8">
       {identity ? <SessionPanel actorName={identity.actor.name} role={identity.role} signedIn={identity.signed_in}
         demo={identity.demo} demoSession={identity.session?.provider_id === "demo"} owner={mayEdit} providers={loginOptions().providers} />

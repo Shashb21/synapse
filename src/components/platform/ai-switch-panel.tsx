@@ -28,7 +28,7 @@ export function AiSwitchPanel({
           <h2 id="ai-switch" className="text-base font-semibold text-foreground">
             AI for all customers (master switch)
           </h2>
-          <p className="mt-1 text-[13px] text-foreground" data-testid="ai-switch-state">
+          <p className="mt-1 text-body text-foreground" data-testid="ai-switch-state">
             {ai ? <>AI is {ai.enabled ? "on" : "off"}
             {ai.enabled ? " — each section below decides where it runs" : " for every customer"}</> : "Master AI switch unavailable. Retry configuration to read its saved state."}
           </p>
@@ -41,7 +41,7 @@ export function AiSwitchPanel({
             This setting applies to every customer. Customers have no AI switch; where a section is off, they see the manual flow only. Master off turns every section off.
           </p>
           {ai?.updated_by ? (
-            <p className="mt-1 text-[11px] text-muted-foreground">
+            <p className="mt-1 text-caption text-muted-foreground">
               Last set by {ai.updated_by} · {ai.updated_at}
             </p>
           ) : null}
@@ -49,7 +49,7 @@ export function AiSwitchPanel({
         {mayToggle && ai ? (
           <AiToggle enabled={ai.enabled} actorName={identity.actor_name} />
         ) : (
-          <p className="text-[11px] text-muted-foreground">{ai ? "Only an admin can change this." : "Master changes unavailable."}</p>
+          <p className="text-caption text-muted-foreground">{ai ? "Only an admin can change this." : "Master changes unavailable."}</p>
         )}
       </div>
 
@@ -73,12 +73,12 @@ export function AiSwitchPanel({
               className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-background px-3 py-2"
             >
               <div className="min-w-0 flex-1">
-                <p className="text-[12px] font-semibold text-foreground">
+                <p className="text-callout font-semibold text-foreground">
                   {section.label}
                 </p>
               </div>
               {!section.built ? (
-                <span className="rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
+                <span className="rounded-sm bg-unknown/15 px-1.5 py-0.5 text-caption font-semibold text-unknown-foreground">
                   No AI module developed yet
                 </span>
               ) : mayToggle && sections ? (
@@ -89,7 +89,7 @@ export function AiSwitchPanel({
                   disabled={!ai || !ai.enabled}
                 />
               ) : (
-                <span className="text-[11px] text-muted-foreground">{sections ? sections[section.id] ? "On" : "Off" : "Unavailable"}</span>
+                <span className="text-caption text-muted-foreground">{sections ? sections[section.id] ? "On" : "Off" : "Unavailable"}</span>
               )}
             </li>
           ))}

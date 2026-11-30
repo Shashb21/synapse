@@ -69,10 +69,10 @@ export function SessionPanel({
           <h2 id="session" className="text-base font-semibold text-foreground">
             Session
           </h2>
-          <p className="mt-1 text-[12px] text-muted-foreground">
+          <p className="mt-1 text-callout text-muted-foreground">
             {actorName} · {ROLE_LABELS[role]}
           </p>
-          <p className="mt-1 text-[11px] text-muted-foreground">
+          <p className="mt-1 text-caption text-muted-foreground">
             {signedIn ? "Signed in" : "Unsigned"}
             {signedIn && demoSession ? " · Demo session" : !signedIn && demo ? " · Demo mode" : ""}
             {owner ? " · Owner" : ""}
@@ -113,10 +113,10 @@ export function SessionPanel({
 
       {!signedIn && DEMO_SIGN_IN ? (
         <details className="min-w-0 border-t border-border pt-3">
-          <summary className="w-fit cursor-pointer rounded-sm text-[12px] font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring">
+          <summary className="w-fit cursor-pointer rounded-sm text-callout font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring">
             Developer tools
           </summary>
-          <p className="mt-2 text-[11px] text-muted-foreground">
+          <p className="mt-2 text-caption text-muted-foreground">
             {demo ? "No identity provider is configured. In development you can continue as a demo user." : "Demo sign-in is available in development only."}
           </p>
           <form
@@ -129,14 +129,14 @@ export function SessionPanel({
               );
             }}
           >
-            <label className="grid min-w-0 gap-1 text-[11px] text-muted-foreground">
+            <label className="grid min-w-0 gap-1 text-caption text-muted-foreground">
               Name
               <Input value={name} placeholder="Your name" onChange={(event) => setName(event.target.value)} />
             </label>
-            <label className="grid min-w-0 gap-1 text-[11px] text-muted-foreground">
+            <label className="grid min-w-0 gap-1 text-caption text-muted-foreground">
               Function
               <select
-                className="h-8 min-w-0 max-w-full rounded-lg border border-input bg-transparent px-2 text-[12px] text-foreground"
+                className="h-8 min-w-0 max-w-full rounded-lg border border-input bg-transparent px-2 text-callout text-foreground"
                 value={fn}
                 onChange={(event) => setFn(event.target.value as ActorFunction)}
               >
@@ -147,10 +147,10 @@ export function SessionPanel({
                 ))}
               </select>
             </label>
-            <label className="grid min-w-0 gap-1 text-[11px] text-muted-foreground">
+            <label className="grid min-w-0 gap-1 text-caption text-muted-foreground">
               Role
               <select
-                className="h-8 min-w-0 max-w-full rounded-lg border border-input bg-transparent px-2 text-[12px] text-foreground"
+                className="h-8 min-w-0 max-w-full rounded-lg border border-input bg-transparent px-2 text-callout text-foreground"
                 value={pickedRole}
                 onChange={(event) => setPickedRole(event.target.value as Role)}
               >

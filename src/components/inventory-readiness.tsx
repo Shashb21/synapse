@@ -6,7 +6,7 @@ import { plural } from "@/lib/plural";
 export function PrioritizationBlockers({ blockers }: { blockers: PrioritizationBlocker[] }) {
   if (blockers.length === 0) return null;
   return (
-    <div className="mt-2 text-[12px] text-muted-foreground">
+    <div className="mt-2 text-callout text-muted-foreground">
       <p className="font-medium text-foreground">Prioritization is paused</p>
       <ul className="mt-1 list-disc space-y-1 pl-4">
         {blockers.map(blocker => (
@@ -38,15 +38,15 @@ export function InventoryReadiness({ cards, readyForPrioritize, readiness }: {
   const sources = cards.filter(card => card.new_source).length;
   return (
     <section aria-label="Inventory review readiness" className="rounded-lg border border-border bg-card p-4" aria-live="polite">
-      <h2 className="text-[13px] font-semibold">Inventory review readiness</h2>
-      <p className="mt-1 text-[12px] text-muted-foreground">
+      <h2 className="text-body font-semibold">Inventory review readiness</h2>
+      <p className="mt-1 text-callout text-muted-foreground">
         {liveCount ? `${plural(liveCount, "live gap")} · ${attention} gaps needing attention` : "No live gaps yet."}
       </p>
-      {cards.length > 0 ? <p className="mt-1 text-[12px] text-muted-foreground">
+      {cards.length > 0 ? <p className="mt-1 text-callout text-muted-foreground">
         {`${unconfirmed} gaps with unconfirmed evidence assessments · ${partial} partial gaps to resolve · ${mappings} gaps needing tactic mapping review · ${sources} gaps needing new source review`}
         {". Review categories can overlap; each gap counts once in gaps needing attention."}
       </p> : null}
-      <p className="mt-1 text-[12px] text-muted-foreground">
+      <p className="mt-1 text-callout text-muted-foreground">
         {attention ? "Inventory review work remains. " : liveCount ? "Inventory review is complete. " : "Add gaps to begin review. "}
         {readyForPrioritize ? "Gap assessments are ready for prioritization. " : null}
         Previously unlocked stages remain available for eligible work. Human review does not mean evidence gaps are addressed.
