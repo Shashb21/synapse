@@ -24,27 +24,70 @@ function decodeXml(s: string): string {
     });
 }
 
-/** Match paragraphs with a closing tag. Empty self-closing tags carry no text. */
-function paragraphMatches(xml: string, namespace: "a" | "w") {
-  const paragraph = new RegExp(`<${namespace}:p(?=[\\s>])[^>]*(?<!/)>([\\s\\S]*?)</${namespace}:p>`, "g");
-  return xml.matchAll(paragraph);
+/** Read outermost selected elements in source order, accounting for nested matches. */
+function* outerElements(xml: string, names: readonly string[]) {
+  const selected = new Set(names);
+  const markup = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<(\/?)([\w:.-]+)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/g;
+  const open: string[] = [];
+  let start = 0;
+  let contentStart = 0;
+  for (const { 0: tag, 1: closing, 2: name, index } of xml.matchAll(markup)) {
+    if (!name || !selected.has(name) || tag.endsWith("/>")) continue;
+    if (!closing) {
+      if (open.length === 0) {
+        start = index;
+        contentStart = index + tag.length;
+      }
+      open.push(name);
+      continue;
+    }
+    if (open.at(-1) !== name) continue;
+    open.pop();
+    if (open.length === 0) {
+      const end = index + tag.length;
+      yield { name, start, end, xml: xml.slice(start, end), contents: xml.slice(contentStart, index) };
+    }
+  }
+}
+
+/** Keep body runs together and report text-box paragraphs separately. */
+function wordParagraph(contents: string): { body: string; textBoxParagraphs: string[] } {
+  const textBoxParagraphs: string[] = [];
+  let cursor = 0;
+  let body = "";
+  for (const box of outerElements(contents, ["w:txbxContent"])) {
+    body += contents.slice(cursor, box.start);
+    cursor = box.end;
+    for (const paragraph of outerElements(box.contents, ["w:p"])) {
+      const text = paragraphText(paragraph.contents, "w").trim();
+      if (text) textBoxParagraphs.push(text);
+    }
+  }
+  body += contents.slice(cursor);
+  return { body, textBoxParagraphs };
 }
 
 function paragraphsIn(xml: string, namespace: "a" | "w"): string[] {
-  return [...paragraphMatches(xml, namespace)]
-    .map((match) => paragraphText(match[1] ?? "", namespace).trim())
-    .filter(Boolean);
+  return [...outerElements(xml, [`${namespace}:p`])].flatMap(({ contents }) => {
+    if (namespace === "a") return [paragraphText(contents, namespace).trim()].filter(Boolean);
+    const { body, textBoxParagraphs } = wordParagraph(contents);
+    return [paragraphText(body, namespace).trim(), ...textBoxParagraphs].filter(Boolean);
+  });
 }
 
 /** Preserve XML text-run separators before dropping genuinely empty paragraphs. */
 function paragraphText(xml: string, namespace: "a" | "w"): string {
+  const separators = namespace === "w" ? "br|cr|tab|noBreakHyphen" : "br|tab";
   const token = new RegExp(
-    `<${namespace}:t\\b[^>]*(?<!/)>([\\s\\S]*?)</${namespace}:t>|<${namespace}:(br|tab)(?=[\\s/>])[^>]*>`,
+    `<${namespace}:t\\b[^>]*(?<!/)>([\\s\\S]*?)</${namespace}:t>|<${namespace}:(${separators})(?=[\\s/>])[^>]*>`,
     "g",
   );
   return [...xml.matchAll(token)].map((match) => {
     if (match[1] !== undefined) return decodeXml(match[1]);
-    return match[2] === "br" ? "\n" : "\t";
+    const separator = match[2];
+    if (separator === "tab") return "\t";
+    if (separator === "noBreakHyphen") return "\u2011";
+    return "\n";
   }).join("");
 }
 
@@ -234,19 +277,26 @@ async function parsePptx(buffer: Buffer): Promise<OfficeExtraction> {
     visibleSlides.set(file, position);
 
     const location = { kind: "slide" as const, ref: `Slide ${position}` };
-    const tablePattern = /<a:tbl\b[^>]*>[\s\S]*?<\/a:tbl>/g;
-    const tables = [...xml.matchAll(tablePattern)];
-    const withoutTables = xml.replace(tablePattern, "");
     const frames = xml.matchAll(/<p:graphicFrame(?=[\s/>])[^>]*?(?:\/>|>([\s\S]*?)<\/p:graphicFrame\s*>)/g);
     const unsupportedFrame = [...frames].some((frame) => !/<a:tbl\b/.test(frame[1] ?? ""));
     if (unsupportedFrame || /<(?:p:pic|c:chart|a:blipFill)\b/i.test(xml)) {
       warnings.push(`Slide ${position} contains image, chart, or unsupported object content that was not extracted`);
     }
 
+    let tableIndex = 0;
     let paragraphIndex = 0;
-    const shapes = withoutTables.matchAll(/<p:(sp|cxnSp)(?=[\s>])[^>]*(?<!\/)>([\s\S]*?)<\/p:\1\s*>/g);
-    for (const [, tag, contents = ""] of shapes) {
-      const textBody = tag === "cxnSp"
+    for (const part of outerElements(xml, ["p:sp", "p:cxnSp", "a:tbl"])) {
+      if (part.name === "a:tbl") {
+        tableIndex += 1;
+        const cells = officeTableBlocks(part.xml, "a", tableIndex, {
+          kind: "slide",
+          ref: `Slide ${position} table ${tableIndex}`,
+        });
+        for (const cell of cells) blocks.push(cell);
+        continue;
+      }
+      const { contents } = part;
+      const textBody = part.name === "p:cxnSp"
         ? /<p:txBody\b[^>]*>([\s\S]*?)<\/p:txBody>/.exec(contents)?.[1] ?? ""
         : contents;
       for (const text of paragraphsIn(textBody, "a")) {
@@ -254,13 +304,6 @@ async function parsePptx(buffer: Buffer): Promise<OfficeExtraction> {
         paragraphIndex += 1;
       }
     }
-    tables.forEach((table, tableIndex) => {
-      const cells = officeTableBlocks(table[0], "a", tableIndex + 1, {
-        kind: "slide",
-        ref: `Slide ${position} table ${tableIndex + 1}`,
-      });
-      for (const cell of cells) blocks.push(cell);
-    });
   }
   await appendPptxNotes(zip, blocks, visibleSlides);
   return { blocks, warnings };
@@ -306,24 +349,6 @@ async function pptxSlides(zip: JSZip): Promise<PptxSlide[]> {
   });
 }
 
-/** Locate complete outer Word tables so nested tables remain one explicitly handled source unit. */
-function wordTableRanges(xml: string): Array<{ start: number; end: number; xml: string }> {
-  const ranges: Array<{ start: number; end: number; xml: string }> = [];
-  const starts: number[] = [];
-  for (const match of xml.matchAll(/<\/?w:tbl(?=[\s/>])[^>]*>/g)) {
-    if (match[0].startsWith("</")) {
-      const start = starts.pop();
-      if (start !== undefined && starts.length === 0) {
-        const end = (match.index ?? 0) + match[0].length;
-        ranges.push({ start, end, xml: xml.slice(start, end) });
-      }
-    } else {
-      starts.push(match.index ?? 0);
-    }
-  }
-  return ranges;
-}
-
 /** Append real speaker-note bodies whose owning slide appeared in the visible deck. */
 async function appendPptxNotes(
   zip: JSZip,
@@ -363,26 +388,31 @@ async function parseDocx(buffer: Buffer): Promise<OfficeExtraction> {
   const blocks: OfficeExtraction["blocks"] = [];
   const warnings: string[] = [];
   let paragraphIndex = 0;
-  const appendParagraphs = (section: string) => {
-    for (const [, contents] of paragraphMatches(section, "w")) {
-      const text = paragraphText(contents ?? "", "w").trim();
-      if (!text) continue;
-      const style = /<w:pStyle\b[^>]*\bw:val=["']([^"']+)["']/.exec(contents ?? "")?.[1] ?? "";
-      const heading = /^heading\d*$/i.test(style.replace(/\s/g, "")) ? text : undefined;
-      const block = officeBlock(text, { kind: "section", ref: `Paragraph ${paragraphIndex + 1}` }, paragraphIndex, heading);
-      blocks.push(heading && paragraphIndex !== 0 ? { ...block, kind: "heading" } : block);
+  let tableIndex = 0;
+  for (const part of outerElements(body, ["w:p", "w:tbl"])) {
+    if (part.name === "w:p") {
+      const paragraph = wordParagraph(part.contents);
+      const text = paragraphText(paragraph.body, "w").trim();
+      if (!text && paragraph.textBoxParagraphs.length === 0) continue;
+      const ref = `Paragraph ${paragraphIndex + 1}`;
+      if (text) {
+        const style = /<w:pStyle\b[^>]*\bw:val=["']([^"']+)["']/.exec(paragraph.body)?.[1] ?? "";
+        const heading = /^heading\d*$/i.test(style.replace(/\s/g, "")) ? text : undefined;
+        const block = officeBlock(text, { kind: "section", ref }, paragraphIndex, heading);
+        blocks.push(heading && paragraphIndex !== 0 ? { ...block, kind: "heading" } : block);
+      }
+      paragraph.textBoxParagraphs.forEach((text, index) => blocks.push({
+        location: { kind: "section", ref: `${ref} text box, paragraph ${index + 1}` },
+        text,
+        kind: "paragraph",
+      }));
       paragraphIndex += 1;
+      continue;
     }
-  };
-
-  let cursor = 0;
-  for (const [index, table] of wordTableRanges(body).entries()) {
-    appendParagraphs(body.slice(cursor, table.start));
-    cursor = table.end;
-    const tableIndex = index + 1;
-    if ((table.xml.match(/<w:tbl(?=[\s/>])/g) ?? []).length > 1) {
+    tableIndex += 1;
+    if ((part.xml.match(/<w:tbl(?=[\s/>])/g) ?? []).length > 1) {
       warnings.push(`nested Word table in Table ${tableIndex}; text was preserved with provenance uncertain`);
-      paragraphsIn(table.xml, "w").forEach((text) => blocks.push({
+      paragraphsIn(part.xml, "w").forEach((text) => blocks.push({
         location: { kind: "section", ref: `Table ${tableIndex}, nested table (provenance uncertain)` },
         heading: `Table ${tableIndex}`,
         text,
@@ -390,10 +420,9 @@ async function parseDocx(buffer: Buffer): Promise<OfficeExtraction> {
       }));
       continue;
     }
-    const cells = officeTableBlocks(table.xml, "w", tableIndex, { kind: "section", ref: `Table ${tableIndex}` });
+    const cells = officeTableBlocks(part.xml, "w", tableIndex, { kind: "section", ref: `Table ${tableIndex}` });
     for (const cell of cells) blocks.push(cell);
   }
-  appendParagraphs(body.slice(cursor));
   if (/<w:(?:drawing|object|pict|altChunk)\b/i.test(xml)) {
     warnings.push("non-text Word objects were not extracted; review drawings, embedded objects, or image-only content");
   }

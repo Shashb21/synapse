@@ -109,18 +109,45 @@ describe("KAN-269 document structure extraction", () => {
     ]);
   });
 
+  it("keeps tables between their surrounding PowerPoint shapes", async () => {
+    const shape = (text: string) => `<p:sp><p:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`;
+    const table = '<p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>34%</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>';
+    const slide = `<p:sld><p:cSld><p:spTree>${shape("Regional coverage")}<p:grpSp>${table}${shape("Next topic")}</p:grpSp></p:spTree></p:cSld></p:sld>`;
+    const buffer = await officeZip({ "ppt/slides/slide1.xml": slide });
+
+    const document = await parseLocalDocument({ filename: "interleaved.pptx", buffer });
+
+    expect(document.blocks.map((block) => [block.location.ref, block.text])).toEqual([
+      ["Slide 1", "Regional coverage"],
+      ["Slide 1 table 1, row 1, column 1", "34%"],
+      ["Slide 1", "Next topic"],
+    ]);
+    expect(document.extraction_warnings).toEqual([]);
+  });
+
+  it("preserves text on both sides of a Word drawing with nested paragraphs", async () => {
+    const buffer = await officeZip({
+      "word/document.xml": '<w:document><w:body><w:p><w:r><w:t xml:space="preserve">Before </w:t></w:r><w:r><w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>Text box</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing></w:r><w:r><w:t>after</w:t></w:r></w:p><w:p><w:r><w:t>Next paragraph</w:t></w:r></w:p></w:body></w:document>',
+    });
+
+    const document = await parseLocalDocument({ filename: "text-box.docx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["Before after", "Text box", "Next paragraph"]);
+    expect(document.extraction_warnings).toEqual([expect.stringMatching(/non-text Word objects/i)]);
+  });
+
   it("decodes UTF-16 text and preserves Word tabs and line breaks", async () => {
     const utf16 = await parseLocalDocument({
       filename: "international.txt",
       buffer: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("Résumé 世界", "utf16le")]),
     });
     const docx = await officeZip({
-      "word/document.xml": '<w:document><w:body><w:p><w:r><w:t>North</w:t></w:r><w:tab/><w:r><w:t>America</w:t></w:r><w:br/><w:r><w:t>Coverage</w:t></w:r></w:p></w:body></w:document>',
+      "word/document.xml": '<w:document><w:body><w:p><w:r><w:t>North</w:t></w:r><w:tab/><w:r><w:t>America</w:t></w:r><w:cr/><w:r><w:t>Coverage</w:t></w:r><w:br/><w:r><w:t>non</w:t><w:noBreakHyphen/><w:t>inferiority</w:t></w:r></w:p></w:body></w:document>',
     });
 
     expect(utf16.blocks.map((block) => block.text)).toEqual(["Résumé 世界"]);
     await expect(parseLocalDocument({ filename: "separators.docx", buffer: docx })).resolves.toMatchObject({
-      blocks: [expect.objectContaining({ text: "North\tAmerica\nCoverage" })],
+      blocks: [expect.objectContaining({ text: "North\tAmerica\nCoverage\nnon\u2011inferiority" })],
     });
     await expect(parseLocalDocument({
       filename: "utf32.txt",
