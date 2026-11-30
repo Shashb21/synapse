@@ -913,7 +913,8 @@ async function saveManualDecision(args: ManualDecision, decide: (current: Placem
     }
     const row: PlacementRow = {
       gap_id: args.gap_id, run_id: current?.run_id ?? null,
-      suggested_band: current?.suggested_band ?? decision.band,
+      // A persisted null is an explicit model finding, not an absent row to fill.
+      suggested_band: current ? current.suggested_band : decision.band,
       suggested_rationale: current?.suggested_rationale ?? "",
       suggested_references: current?.suggested_references ?? [],
       ...decision, rationale, human_band: true,

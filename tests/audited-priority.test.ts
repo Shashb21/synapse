@@ -163,6 +163,35 @@ describe("audited manual priority decisions", () => {
     expect(result.body.placement).toMatchObject({ band: "medium", axis_scores: { decision_impact: 70 }, suggested_rationale: "Relevant to the decision" });
   });
 
+  it("keeps an explicit null suggestion when a reviewer saves a manual band", async () => {
+    const id = await scoped(() => createReviewedGap({ statement: "No evidence distinguishes the treatment settings." }));
+    await scoped(() => db().insert(kernel.priorityPlacements).values({
+      gap_id: id,
+      axis_scores: {},
+      suggested_band: null,
+      suggested_rationale: "Insufficient evidence to recommend a band",
+      band: null,
+      validated: false,
+      at: "2026-01-01T00:00:00.000Z",
+    }));
+    const current = (await scoped(listPlacements)).find((row) => row.gap_id === id)!;
+
+    const result = await post({
+      action: "set_placement",
+      gap_id: id,
+      band: "medium",
+      reason: "Committee set a provisional planning band",
+      expected_version: current.version,
+    });
+
+    expect(result.status).toBe(200);
+    expect(result.body.placement).toMatchObject({ band: "medium", suggested_band: null });
+    expect((await scoped(listPlacements)).find((row) => row.gap_id === id)).toMatchObject({
+      band: "medium",
+      suggested_band: null,
+    });
+  });
+
   it("rejects missing/short reasons and missing versions for every priority entry point", async () => {
     const current = (await scoped(listPlacements)).find((row) => row.gap_id === gapId)!;
     const history = await scoped(() => entityHistory([gapId]));
