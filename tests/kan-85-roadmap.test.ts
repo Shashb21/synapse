@@ -412,6 +412,28 @@ describe("KAN-85: inclusion, objective and outputs", () => {
     });
   });
 
+  it("places a design whose S9 duration and readout lag include fractional months", () => {
+    const state = buildSeed();
+    const tactic = state.tactics.find((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    )!;
+    tactic.start_date = "2026-01-01";
+    tactic.evidence_available = null;
+
+    const model = buildTimeline({
+      state,
+      placements: [],
+      designs: new Map([[tactic.id, { duration_months: 1.5, readout_lag_months: 0.5 }]]),
+      anchor: ANCHOR,
+    });
+
+    expect(model.pending.some((activity) => activity.tactic_id === tactic.id)).toBe(false);
+    expect(model.activities.find((activity) => activity.tactic_id === tactic.id)).toMatchObject({
+      end_date: "2026-02-15",
+      readout_date: "2026-03-01",
+    });
+  });
+
   it("keeps a model schedule pending when a dependency shift exceeds the supported calendar", () => {
     const state = buildSeed();
     const [upstream, dependent] = state.tactics.filter((candidate) =>

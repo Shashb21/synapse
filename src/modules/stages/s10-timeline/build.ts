@@ -279,9 +279,14 @@ export function addMonths(iso: string, months: number): string {
   const date = new Date(iso);
   const day = date.getUTCDate();
   date.setUTCDate(1);
-  date.setUTCMonth(date.getUTCMonth() + months);
+  const wholeMonths = Math.floor(months);
+  const fractionalMonth = months - wholeMonths;
+  date.setUTCMonth(date.getUTCMonth() + wholeMonths);
   const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
   date.setUTCDate(Math.min(day, lastDay));
+  // A date-only schedule represents a fractional month by its position in the
+  // destination month (the same convention the timeline drag surface uses).
+  date.setUTCDate(date.getUTCDate() + Math.floor(fractionalMonth * lastDay));
   return date.toISOString().slice(0, 10);
 }
 
@@ -292,7 +297,7 @@ export function addMonths(iso: string, months: number): string {
  * reviewable failure instead of an extended ISO year such as +010000-01.
  */
 function addMonthsWithinTacticRange(iso: string, months: number): string | null {
-  if (!Number.isSafeInteger(months) || months < 0) return null;
+  if (!Number.isFinite(months) || !Number.isSafeInteger(Math.floor(months)) || months < 0) return null;
   try {
     const date = addMonths(iso, months);
     return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null;
