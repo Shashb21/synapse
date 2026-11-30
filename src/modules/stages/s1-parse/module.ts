@@ -24,7 +24,7 @@ import {
   extractCandidateTactics,
   splitSourceIntoBlocks,
 } from "@/lib/iegp/engine";
-import { parseLocalDocument } from "@/lib/ingest/local-parse";
+import { decodeTextBuffer, parseLocalDocument } from "@/lib/ingest/local-parse";
 import { parseWithLlm } from "@/lib/ingest/llm-structure";
 import { isTestStub, requireLlm } from "@/modules/kernel/llm";
 import type { ActorFunction, SourceType } from "@/lib/iegp/enums";
@@ -84,11 +84,11 @@ export type ParseOutput = z.infer<typeof outputSchema>;
 
 const PARSER_VERSION = "2.0.0";
 
-function qualityOf(blocks: ParsedDocumentBlock[]): ParseQuality {
+function qualityOf(blocks: ParsedDocumentBlock[], extractionWarnings: string[] = []): ParseQuality {
   const characters = blocks.reduce((sum, block) => sum + block.text.length, 0);
   const cueBlocks = extractCandidateGaps(blocks).map((gap) => gap.source_id);
   const tacticBlocks = extractCandidateTactics(blocks).map((tactic) => tactic.source_id);
-  const warnings: string[] = [];
+  const warnings = [...new Set(extractionWarnings)];
   if (blocks.length === 0) warnings.push("no blocks recovered");
   if (characters < 200) warnings.push("very little text recovered");
   if (cueBlocks.length === 0) warnings.push("no evidence-need language detected");
@@ -130,21 +130,24 @@ async function parsePayload(ctx: ModuleContext, file_id: string, record: SourceF
     `parse:${file_id}`,
     async () => {
       if (isTestStub()) {
-        const text =
-          record.mime.startsWith("text/") || record.filename.endsWith(".txt")
-            ? buffer.toString("utf8")
-            : (await parseLocalDocument({ filename: record.filename, buffer, mime: record.mime })).blocks
-                .map((block) => block.text)
-                .join("\n\n");
+        const local = record.mime.startsWith("text/") || record.filename.endsWith(".txt")
+          ? undefined
+          : await parseLocalDocument({ filename: record.filename, buffer, mime: record.mime });
+        const text = local ? local.blocks.map((block) => block.text).join("\n\n") : decodeTextBuffer(buffer);
         return {
           text,
-          sections: undefined,
+          sections: local?.blocks.map((block) => ({
+            heading: block.heading ?? block.location.ref,
+            text: block.text,
+            location: block.location.ref,
+          })),
           parser: "local" as const,
           dropped_units: [],
           stakeholder: null,
+          extraction_warnings: local?.extraction_warnings ?? [],
         };
       }
-      const { document, dropped, dropped_units, split_units, stakeholder_rationale } = await parseWithLlm({
+      const { document, dropped, dropped_units, split_units, stakeholder_rationale, extraction_warnings } = await parseWithLlm({
         filename: record.filename,
         buffer,
         mime: record.mime,
@@ -163,6 +166,7 @@ async function parsePayload(ctx: ModuleContext, file_id: string, record: SourceF
         parser: "llm" as const,
         dropped_units,
         stakeholder: { stakeholder_function: document.stakeholder_function as string, rationale: stakeholder_rationale },
+        extraction_warnings,
       };
     },
     record.mime,
@@ -218,6 +222,7 @@ export const parseModule: SynapseModule<ParseInput, ParseOutput> = {
               text: section.text,
               location: section.location,
             })),
+            parsed.extraction_warnings,
           );
           documents.push({
             id: `dry-${file_id}`,
@@ -261,7 +266,7 @@ export const parseModule: SynapseModule<ParseInput, ParseOutput> = {
             // Kept beside the source's function (chosen at upload or by a human override), never over it.
             await recordLlmSourceStakeholder({ source_id, ...parsed.stakeholder });
           }
-          const quality = qualityOf(blocks);
+          const quality = qualityOf(blocks, parsed.extraction_warnings);
           const id = newId("DOC");
           await db().insert(parsedDocuments).values({
             id,

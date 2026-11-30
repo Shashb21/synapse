@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/modules";
 import { NoRouteError } from "@/modules/llm/provider";
 import type { ModuleContext, ResolvedRoute } from "@/modules/kernel/contracts";
-import { parseWithLlm, structureWithLlm, type RawUnit } from "@/lib/ingest/llm-structure";
+import {
+  MAX_STRUCTURE_REQUEST_CHARS,
+  parseWithLlm,
+  structureWithLlm,
+  type RawUnit,
+} from "@/lib/ingest/llm-structure";
 import { parseModule as s1ParseModule } from "@/modules/stages/s1-parse/module";
 
 /**
@@ -73,6 +78,44 @@ describe("LLM structuring", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.body.units).toEqual([{ unit: "u1", location: "p.1", text }]);
     expect(result.blocks).toEqual([{ text, kind: "paragraph", location: { kind: "page", ref: "p.1" } }]);
+  });
+
+  it("bounds actual serialized provider requests when many units repeat compact location context", async () => {
+    const repeatedHeader = "H".repeat(256);
+    const sourceUnits: RawUnit[] = Array.from({ length: 1_999 }, (_, index) => ({
+      location: { kind: "section", ref: `Table 1, row ${index + 2}, column 1 (column header: ${repeatedHeader})` },
+      text: `v${index}`,
+    }));
+    const { ask, calls } = scripted((call) => ({
+      units: (call.body.units as { unit: string; text: string }[]).map((unit) => ({
+        unit: unit.unit,
+        blocks: [{ text: unit.text, kind: "table_cell", heading: null }],
+      })),
+    }));
+
+    const result = await structureWithLlm({ filename: "compact-context.docx", units: sourceUnits, ask });
+
+    expect(calls.length).toBeGreaterThan(1);
+    expect(calls.every((call) => JSON.stringify(call.body).length <= MAX_STRUCTURE_REQUEST_CHARS)).toBe(true);
+    expect(result.blocks.map((block) => block.text)).toEqual(sourceUnits.map((unit) => unit.text));
+    expect(result.blocks.map((block) => block.location.ref)).toEqual(sourceUnits.map((unit) => unit.location.ref));
+  });
+
+  it("sizes a JSON-escaped source cell and its retry without losing text or coordinates", async () => {
+    const text = '\\'.repeat(12_000);
+    const location = { kind: "section" as const, ref: "Table 1, row 2, column 1" };
+    const { ask, calls } = scripted((call) => ({
+      units: (call.body.units as { unit: string; text: string }[])
+        .filter(() => call.purpose !== "parse-structure:1" || Boolean(call.body.note))
+        .map((unit) => ({ unit: unit.unit, blocks: [{ text: unit.text, kind: "table_cell" }] })),
+    }));
+
+    const result = await structureWithLlm({ filename: "cell.docx", units: [{ text, location }], ask });
+
+    expect(calls.some((call) => call.body.note)).toBe(true);
+    expect(calls.every((call) => JSON.stringify(call.body).length <= MAX_STRUCTURE_REQUEST_CHARS)).toBe(true);
+    expect(result.blocks.map((block) => block.text).join("")).toBe(text);
+    expect(result.blocks.every((block) => block.location.ref === location.ref)).toBe(true);
   });
 
   it("splits a unit over the cap before assigning prompt ids and keeps repeated text distinct", async () => {

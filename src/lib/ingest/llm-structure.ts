@@ -17,6 +17,10 @@ import { mimeForFilename, parseLocalDocument } from "./local-parse";
 export type RawUnit = {
   location: ParsedBlock["location"];
   text: string;
+  /** Mechanical structural context for the model; it is never source text. */
+  heading?: string;
+  /** Observed source omissions attached to the first available unit. */
+  extraction_warnings?: string[];
   /** Internal marker for slices whose edge whitespace is part of source fidelity. */
   preserveBoundaryWhitespace?: boolean;
 };
@@ -40,6 +44,11 @@ const BLOCK_KINDS = [
 
 /** Characters of source text per prompt; keeps each call well inside context. */
 const CHUNK_CHARS = 12_000;
+
+/** Largest serialized structure request, including mechanical location provenance. */
+export const MAX_STRUCTURE_REQUEST_CHARS = CHUNK_CHARS + 4_096;
+
+const STRUCTURE_RETRY_NOTE = "An earlier answer did not provide a valid parse for these units. For each unit, return verbatim blocks that cover its complete text in source order, using only the listed kinds. If the whole unit is noise, return no blocks and give a dropped_reason.";
 
 /**
  * The most one document may cost to parse (KAN-20): raw units (paragraphs,
@@ -162,15 +171,32 @@ function materializeSplitBlocks(unit: RawUnit, blocks: UnitAnswer["blocks"]): st
 }
 
 /** Split oversized extracted units without changing their source text or location. */
-function splitOversizedUnits(units: RawUnit[]): ParseUnit[] {
+function splitOversizedUnits(units: RawUnit[], envelopeChars: number): ParseUnit[] {
   return units.flatMap((unit, index) => {
-    if (unit.text.length <= CHUNK_CHARS) return [unit];
+    // Reserve the longest possible generated id before assigning ids to the pieces.
+    const metadataChars = JSON.stringify(promptUnit({ id: "u9007199254740991", unit: { ...unit, text: "" } })).length;
+    const available = MAX_STRUCTURE_REQUEST_CHARS - envelopeChars - metadataChars;
+    const encodedLength = (text: string) => JSON.stringify(text).length - 2;
+    if (unit.text.length <= CHUNK_CHARS && encodedLength(unit.text) <= available) return [unit];
+    if (available < 6) {
+      throw new TrustedApplicationError("A source location is too long to fit in a parse request. Shorten the heading or filename and upload again.", "parse_limit", 422);
+    }
 
     const parts: ParseUnit[] = [];
     const split_unit = { index, text: unit.text };
     let start = 0;
     while (start < unit.text.length) {
       let end = Math.min(start + CHUNK_CHARS, unit.text.length);
+      if (encodedLength(unit.text.slice(start, end)) > available) {
+        let low = start;
+        let high = end;
+        while (low + 1 < high) {
+          const middle = low + Math.floor((high - low) / 2);
+          if (encodedLength(unit.text.slice(start, middle)) <= available) low = middle;
+          else high = middle;
+        }
+        end = low;
+      }
       // String indexes are UTF-16 code-unit offsets. Move the boundary back
       // when it would leave a surrogate pair split across two prompts.
       if (
@@ -184,7 +210,7 @@ function splitOversizedUnits(units: RawUnit[]): ParseUnit[] {
         end -= 1;
       }
       parts.push({
-        location: unit.location,
+        ...unit,
         text: unit.text.slice(start, end),
         preserveBoundaryWhitespace: true,
         split_unit,
@@ -204,25 +230,44 @@ export async function extractRawUnits(args: {
   const lower = args.filename.toLowerCase();
   const mime = args.mime || mimeForFilename(args.filename);
   if (lower.endsWith(".pdf") || mime === "application/pdf") {
-    const pdf = await getDocumentProxy(new Uint8Array(args.buffer));
-    const { text } = await extractText(pdf, { mergePages: false });
+    let text: string | string[];
+    try {
+      const pdf = await getDocumentProxy(new Uint8Array(args.buffer));
+      ({ text } = await extractText(pdf, { mergePages: false }));
+    } catch (error) {
+      const detail = error instanceof Error && error.message ? `: ${error.message}` : ".";
+      throw new Error(`${args.filename} could not be read as a text PDF${detail} Upload a text-readable PDF.`);
+    }
     const pages = Array.isArray(text) ? text : [text];
-    const units = pages.flatMap((page, index) =>
-      page
+    const pageUnits = pages.map((page, index) =>
+      String(page ?? "")
         .split(/\n\s*\n/)
         .map((chunk) => chunk.trim())
         .filter(Boolean)
         .map((chunk) => ({ location: { kind: "page" as const, ref: `p.${index + 1}` }, text: chunk })),
     );
+    const warnings = pageUnits.flatMap((units, index) => units.length
+      ? []
+      : [`p.${index + 1} has no extractable text; it may be scanned or image-only and was not included`]);
+    const units = pageUnits.flat();
     if (units.length === 0) {
       throw new Error(`${args.filename} has no extractable text (a scanned PDF needs OCR, which is not available).`);
     }
-    return units;
+    return units.map((unit, index) => index === 0 && warnings.length
+      ? { ...unit, extraction_warnings: warnings }
+      : unit);
   }
-  // The local extractors already read PPTX, DOCX, XLSX and text; only their
-  // text and location are kept — the headings and kinds they guessed are not.
+  // PowerPoint slides and Word sections provide mechanical heading context.
+  // Plain text and spreadsheets use the existing text-and-location payload.
   const local = await parseLocalDocument(args);
-  return local.blocks.map((block) => ({ location: block.location, text: block.text }));
+  return local.blocks.map((block, index) => ({
+    location: block.location,
+    text: block.text,
+    ...(block.heading !== undefined && (block.location.kind === "slide" || block.location.kind === "section")
+      ? { heading: block.heading }
+      : {}),
+    ...(index === 0 && local.extraction_warnings.length ? { extraction_warnings: local.extraction_warnings } : {}),
+  }));
 }
 
 /** A unit the model judged to be noise, kept verbatim so a human can restore it. */
@@ -269,18 +314,37 @@ function readAnswer(unit: RawUnit, row: unknown): UnitAnswer | undefined {
   return { blocks: out, dropped_reason: reason || null };
 }
 
-function chunk(units: { id: string; unit: RawUnit }[]): { id: string; unit: RawUnit }[][] {
-  const chunks: { id: string; unit: RawUnit }[][] = [];
-  let current: { id: string; unit: RawUnit }[] = [];
-  let size = 0;
+type PromptUnit = { id: string; unit: RawUnit };
+
+/** Project a source unit into the wire format used by both sizing and the actual request. */
+function promptUnit({ id, unit }: PromptUnit) {
+  return { unit: id, location: unit.location.ref, heading: unit.heading, text: unit.text };
+}
+
+function structureRequestUser(filename: string, units: PromptUnit[], note?: string): string {
+  return JSON.stringify({ filename, note, units: units.map(promptUnit) });
+}
+
+/** Preserve historical source chunk boundaries unless serialized JSON needs an earlier break. */
+function chunk(units: PromptUnit[], envelopeChars: number): PromptUnit[][] {
+  const chunks: PromptUnit[][] = [];
+  let current: PromptUnit[] = [];
+  let sourceChars = 0;
+  let requestChars = envelopeChars;
   for (const entry of units) {
-    if (current.length > 0 && size + entry.unit.text.length > CHUNK_CHARS) {
+    const unitChars = JSON.stringify(promptUnit(entry)).length;
+    if (current.length && (
+      sourceChars + entry.unit.text.length > CHUNK_CHARS ||
+      requestChars + 1 + unitChars > MAX_STRUCTURE_REQUEST_CHARS
+    )) {
       chunks.push(current);
       current = [];
-      size = 0;
+      sourceChars = 0;
+      requestChars = envelopeChars;
     }
+    requestChars += (current.length ? 1 : 0) + unitChars;
+    sourceChars += entry.unit.text.length;
     current.push(entry);
-    size += entry.unit.text.length;
   }
   if (current.length > 0) chunks.push(current);
   return chunks;
@@ -300,8 +364,9 @@ export async function structureWithLlm(args: {
   dropped_units: DroppedUnit[];
   split_units: Partial<Record<number, SplitUnit>>;
 }> {
-  const entries = splitOversizedUnits(args.units).map((unit, index) => ({ id: `u${index + 1}`, unit }));
-  const groups = chunk(entries);
+  const envelopeChars = structureRequestUser(args.filename, [], STRUCTURE_RETRY_NOTE).length;
+  const entries = splitOversizedUnits(args.units, envelopeChars).map((unit, index) => ({ id: `u${index + 1}`, unit }));
+  const groups = chunk(entries, envelopeChars);
   const requiredCalls = groups.length + (args.includeStakeholder ? 1 : 0);
   const label = args.includeStakeholder ? "This document" : args.filename;
   const tooLong = parseLimitError(label, entries.length, requiredCalls);
@@ -319,16 +384,10 @@ export async function structureWithLlm(args: {
       describe: (id) => `${byId.get(id)!.location.ref} (${id})`,
       remedy: "upload the file again or switch the parse route in /admin/control.",
       ask: async (missing, attempt) => {
+        const units = missing.map((id) => ({ id, unit: byId.get(id)! }));
         const payload = (await args.ask({
           system: STRUCTURE_SYSTEM,
-          user: JSON.stringify({
-            filename: args.filename,
-            note:
-              attempt > 1
-                ? "An earlier answer did not provide a valid parse for these units. For each unit, return verbatim blocks that cover its complete text in source order, using only the listed kinds. If the whole unit is noise, return no blocks and give a dropped_reason."
-                : undefined,
-            units: missing.map((id) => ({ unit: id, location: byId.get(id)!.location.ref, text: byId.get(id)!.text })),
-          }),
+          user: structureRequestUser(args.filename, units, attempt > 1 ? STRUCTURE_RETRY_NOTE : undefined),
           purpose: `parse-structure:${index + 1}`,
         })) as { units?: { unit?: string }[] } | null;
         const map = new Map<string, UnitAnswer>();
@@ -420,9 +479,11 @@ export async function parseWithLlm(args: {
   dropped_units: DroppedUnit[];
   split_units: Partial<Record<number, SplitUnit>>;
   stakeholder_rationale: string;
+  extraction_warnings: string[];
 }> {
   const mime = args.mime || mimeForFilename(args.filename);
   const units = await extractRawUnits({ filename: args.filename, buffer: args.buffer, mime });
+  const extraction_warnings = units.flatMap((unit) => unit.extraction_warnings ?? []);
   const requestBudget = args.requestBudget ?? createParseRequestBudget();
   const ask: Ask = (request) => args.ask({ ...request, requestBudget });
   const { blocks, dropped, dropped_units, split_units } = await structureWithLlm({ filename: args.filename, units, includeStakeholder: true, ask });
@@ -440,10 +501,12 @@ export async function parseWithLlm(args: {
       ingested_at: new Date().toISOString(),
       blocks: numbered,
       fullText: numbered.map((block) => `[${block.location.ref}] ${block.text}`).join("\n"),
+      extraction_warnings,
     },
     dropped,
     dropped_units,
     split_units,
     stakeholder_rationale: stakeholder.rationale,
+    extraction_warnings,
   };
 }

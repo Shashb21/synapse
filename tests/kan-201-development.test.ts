@@ -564,11 +564,13 @@ describe("KAN-201 owner Development setup", () => {
           },
         ],
         fullText: "Need comparative evidence",
+        extraction_warnings: [],
       },
       dropped: [],
       dropped_units: [],
       split_units: {},
       stakeholder_rationale: "Test fixture",
+      extraction_warnings: [],
     });
     const input = {
       revision: 2,
