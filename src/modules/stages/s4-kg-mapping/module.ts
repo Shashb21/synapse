@@ -1190,6 +1190,9 @@ async function freezeFacts(input: z.infer<typeof inputSchema>) {
   return { state: await readStageState() };
 }
 
+/** An experiment may retain an invalid reference for scoring without adopting its coverage. */
+export class InvalidMappingCitation extends Error {}
+
 /** Build isolated coverage using the real dimension and citation contracts, without human adoption. */
 export function developmentMappingCoverages(state: IegpState, rows: MappingTableRow[], runId: string): IegpState["coverages"] {
   return rows.flatMap(row => {
@@ -1197,7 +1200,7 @@ export function developmentMappingCoverages(state: IegpState, rows: MappingTable
     return row.mappings.filter(mapping => !mapping.review_only).map(mapping => {
       if (!state.tactics.some(tactic => tactic.id === (mapping.parent_tactic_id ?? mapping.tactic_id))) throw new Error("Mapping names an unknown tactic.");
       const referencesRequired = mapping.coverage !== "not_relevant" || Boolean(mapping.references?.length);
-      if (referencesRequired && !inspectSuppliedJudgementReferences(suppliedJudgementRecords(state, [row.gap_id]), mapping.references).length) throw new Error("Mappings require valid supplied-record references; relevant mappings require at least one.");
+      if (referencesRequired && !inspectSuppliedJudgementReferences(suppliedJudgementRecords(state, [row.gap_id]), mapping.references).length) throw new InvalidMappingCitation("Mappings require valid supplied-record references; relevant mappings require at least one.");
       const dimensions = emptyDimensions();
       if (mapping.dimensions) for (const dimension of COVERAGE_DIMENSIONS) dimensions[dimension] = { value: mapping.dimensions[dimension], rationale: mapping.rationale, lock: unlocked() };
       return { id: `${runId}:${row.gap_id}:${mapping.tactic_id}`, creation_run_id: runId, human_adopted: false, assessment_origin: "ai" as const, gap_id: row.gap_id, tactic_id: mapping.parent_tactic_id ?? mapping.tactic_id, expansion_id: mapping.expansion_id ?? null, dimensions, overall: mapping.coverage, overall_rationale: mapping.rationale, overall_lock: unlocked(), stale: false, needs_review: false };

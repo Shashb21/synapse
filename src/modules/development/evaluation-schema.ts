@@ -24,3 +24,6 @@ export const evaluatorReplySchema = z.object({
   unmatched_output_ids: z.array(z.string().min(1).max(200)).max(MAX_EVALUATION_SEMANTIC_ITEMS), unmatched_reference_ids: z.array(z.string().min(1).max(400)).max(MAX_EVALUATION_SEMANTIC_ITEMS),
 }).strict();
 export type EvaluatorReply = z.infer<typeof evaluatorReplySchema>;
+
+/** New blind graders return one-to-one positive matches; version 1 keeps its original reply contract. */
+export const blindEvaluatorReplySchema = evaluatorReplySchema.partial({ unmatched_output_ids: true, unmatched_reference_ids: true });

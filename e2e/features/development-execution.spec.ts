@@ -17,6 +17,7 @@ test("owner configures and starts a frozen execution", async ({ page }) => {
   await page.getByLabel("Private source file").setInputFiles({ name: "source.txt", mimeType: "text/plain", buffer: Buffer.from("Need comparative evidence.") });
   await page.getByRole("button", { name: "Upload source", exact: true }).click();
   await expect(page.getByText("source.txt", { exact: true })).toBeVisible();
+  await page.getByLabel("Generation settings").selectOption("experimental");
   await page.getByText("Gap extraction route and roles").click();
   // Act: select the experimental mode and request a fresh run.
   await page.getByLabel("Execution mode").selectOption("single_pass");

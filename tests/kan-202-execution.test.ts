@@ -313,7 +313,7 @@ it.each(['standard', 'single_pass'] as const)('uses explicit actual role routes 
   for (const key of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY']) vi.stubEnv(key, 'test-only-fake-key');
   const route = (provider_id: string, model: string, temperature: number) => ({ provider_id, model, temperature, max_tokens: 4096, fallbacks: [] });
   const overrides = mode === 'standard' ? { critic: route('openai', 'gpt-5.1', 0.4), reviser: route('anthropic-claude', 'claude-sonnet-5-5', 0.5), internal_judge: route('google-gemini', 'gemini-3.8-flash', 0.6) } : { proposer: route('openai', 'gpt-5.1', 0.7) };
-  const input = { revision: 2, target: 'gap_extraction', config: { mode, stages: { gap_extraction: { route: route('xai-grok', 'grok-3', 0.3), overrides } } }, prerequisites: {} };
+  const input = { revision: 2, settings_source: 'experimental', target: 'gap_extraction', config: { mode, stages: { gap_extraction: { route: route('xai-grok', 'grok-3', 0.3), overrides } } }, prerequisites: {} };
   // Seed real rows: empty-table comparisons could hide accidental writes to defaults.
   await setRouteConfig({ stage: 'S2', provider_id: 'openai', model: 'gpt-5.1', temperature: 0.12, max_tokens: 2345, fallbacks: [], actor_name: 'KAN-211 live sentinel' });
   await seedHistoricalRoute(1.1, 'KAN-211 legacy sentinel');
@@ -330,6 +330,8 @@ it.each(['standard', 'single_pass'] as const)('uses explicit actual role routes 
   const response = await POST(request(input), ctx(e.id));
   expect(response.status).toBe(202);
   const execution = (await response.json()).execution;
+  expect(execution.manifest.settings_source).toBe('experimental');
+  expect(execution.manifest.production_stages.gap_extraction.route).toMatchObject({ provider_id: 'openai', model: 'gpt-5.1', temperature: 0.12 });
   const { sends } = providerScript(execution.id, { revise: mode === 'standard' });
   const completed = await finish(e.id, execution.id);
   expect(completed.generation_status).toBe('succeeded');
@@ -414,4 +416,19 @@ it('recovers a pre-dispatch queued request and rejects a mismatched replay reque
   await executionStore.releaseExecution(execution.id, claim!.token, 'queued');
   expect((await finish(e.id, execution.id)).generation_status).toBe('succeeded');
   expect(send).toHaveBeenCalledOnce();
+});
+
+it('freezes the effective production proposer route by default and blocks an unbound reviewed run', async () => {
+  const experiment = await draft();
+  const unavailable = await POST(request({ revision: 2, target: 'matching_coverage', reviewed_run_ids: { matching_coverage: 'unverified' } }), ctx(experiment.id));
+  expect(unavailable.status).toBe(409);
+  expect(await unavailable.json()).toMatchObject({ code: 'reviewed_replay_unavailable' });
+  vi.stubEnv('OPENAI_API_KEY', 'test-only-fake-key');
+  await setRouteConfig({ stage: 'S2', provider_id: 'openai', model: 'gpt-5.1', temperature: 0.15, max_tokens: 4096, fallbacks: [], actor_name: 'test' });
+  const response = await start(experiment.id, 2, 'gap_extraction');
+  expect(response.status).toBe(202);
+  const { manifest } = (await response.json()).execution;
+  expect(manifest.settings_source).toBe('production');
+  expect(manifest.routes.gap_extraction.proposer.actual).toMatchObject({ provider_id: 'openai', model: 'gpt-5.1', params: { temperature: 0.15, max_tokens: 4096 } });
+  expect(manifest.prompts.gap_extraction).toEqual({ id: 'v1.0-baseline', instruction: '' });
 });

@@ -10,16 +10,26 @@ import { executionConfigSchema, SECTION_DEPENDENCIES, SECTION_STAGES } from './e
 import { sectionSchema, DevelopmentError, type DevelopmentSection, type DevelopmentDocument } from './schema';
 import { getExperiment, requireRevision } from './store';
 import { developmentModuleIdentity } from './stage-execution';
-import { freezeRoutes } from './routes';
+import { productionPrompts, freezeGenerationSettings } from './production-settings';
+import { freezeReviewedReplay, type ReviewedSection } from './reviewed-replay';
 import { reserveExecution, sectionHistory, listEvaluationAssociations, evaluationFreshness, type EvaluationAssociation, type Execution, type ExecutionManifest, type ReferenceIdentity, type SectionAttempt } from './execution-store';
 export const SECTIONS = sectionSchema.options;
-export const startExecutionSchema = z.object({
+const startFields = z.object({
+  settings_source: z.enum(['production', 'experimental']).optional(),
+  reviewed_run_ids: z.object({ matching_coverage: z.string().trim().min(1).max(200).optional(), partial_splitting: z.string().trim().min(1).max(200).optional() }).strict().optional(),
   revision: z.number().int().positive(),
   cost_controls: costControlsSchema.optional(),
   target: z.union([z.literal('all'), sectionSchema]),
   config: executionConfigSchema.default(() => executionConfigSchema.parse({})),
   prerequisites: z.partialRecord(sectionSchema, z.object({ attempt_id: z.string().min(1).max(200), output_id: z.string().regex(/^[a-f0-9]{64}$/) }).strict()).default({}),
 }).strict();
+// Older clients explicitly supplied route settings before settings_source existed.
+export const startExecutionSchema = z.preprocess(value => {
+  if (value && typeof value === 'object' && !('settings_source' in value) && 'config' in value &&
+      value.config && typeof value.config === 'object' && 'stages' in value.config)
+    return { ...value, settings_source: 'experimental' };
+  return value && typeof value === 'object' ? { settings_source: 'production', ...value } : value;
+}, startFields);
 export type StartExecutionInput = z.infer<typeof startExecutionSchema>;
 /** A deployment identity prevents resuming under changed code even when module versions were not bumped. */
 export function executionCodeIdentity(): string {
@@ -42,7 +52,10 @@ export async function requireSectionAi(section: DevelopmentSection): Promise<voi
 const hash = (value: unknown) => sha256(canonicalParsedJson(value));
 /** Compare only generation inputs for an upstream section; evaluator-only changes remain independent. */
 export function generationIdentity(manifest: ExecutionManifest, section: DevelopmentSection): string {
-  return hash({ sources: manifest.sources, mode: manifest.config.mode, stage: manifest.config.stages[section], module: manifest.modules[section], prompt: manifest.prompts[section], code: manifest.code_identity });
+  return hash({ sources: manifest.sources, mode: manifest.config.mode, stage: manifest.config.stages[section], route: manifest.routes?.[section], reviewed_input: reviewedInput(manifest, section)?.identity, settings_source: manifest.settings_source, module: manifest.modules[section], prompt: manifest.prompts[section], code: manifest.code_identity });
+}
+function reviewedInput(manifest: ExecutionManifest, section: DevelopmentSection) {
+  return section === 'matching_coverage' || section === 'partial_splitting' ? manifest.reviewed_inputs?.[section] : undefined;
 }
 export type SectionFreshness = { current: boolean; reasons: ('newer_attempt' | 'generation_inputs_changed' | 'prerequisite_changed')[] };
 /** Compare a historical attempt with the latest attempts and current generation inputs. */
@@ -51,6 +64,7 @@ export function sectionFreshness(attempt: SectionAttempt & { manifest: Execution
   const visit = (item: SectionAttempt & { manifest: ExecutionManifest }) => {
     if (history.find(row => row.section === item.section)?.id !== item.id) reasons.add('newer_attempt');
     if (generationIdentity(item.manifest, item.section) !== generationIdentity(current, item.section)) reasons.add('generation_inputs_changed');
+    if (reviewedInput(item.manifest, item.section)) return;
     for (const dependency of SECTION_DEPENDENCIES[item.section]) {
       const latest = history.find(row => row.section === dependency);
       if (!latest || latest.status !== 'succeeded' || !latest.result || item.prerequisites[dependency] !== latest.id || item.result?.prerequisite_ids[dependency] !== latest.result.output_id) { reasons.add('prerequisite_changed'); continue; }
@@ -64,7 +78,7 @@ export function sectionFreshness(attempt: SectionAttempt & { manifest: Execution
 function bindPrerequisites(manifest: ExecutionManifest, input: StartExecutionInput, history: (SectionAttempt & { manifest: ExecutionManifest })[]): void {
   const required = new Set<DevelopmentSection>();
   const visit = (section: DevelopmentSection) => { for (const dependency of SECTION_DEPENDENCIES[section]) if (!required.has(dependency)) { required.add(dependency); visit(dependency); } };
-  if (input.target !== 'all') visit(input.target);
+  if (input.target !== 'all' && !reviewedInput(manifest, input.target)) visit(input.target);
   if (Object.keys(input.prerequisites).some(section => !required.has(section as DevelopmentSection))) throw new DevelopmentError(409, 'invalid_prerequisite', 'Supply exactly the current direct and transitive prerequisite identities.');
   for (const section of required) {
     const latest = history.find(attempt => attempt.section === section);
@@ -102,9 +116,10 @@ export async function historyMetadata(experimentId: string, executions: Executio
   const experiment = await getExperiment(experimentId);
   const history = await sectionHistory(experimentId);
   const durableEvaluations = await listAttemptEvaluations(experimentId, executions.flatMap(execution => execution.sections.map(section => section.id)));
+  const activePrompts = executions.some(item => item.manifest.settings_source) ? await productionPrompts(experiment.source_workspace_id) : null;
   const entries = await Promise.all(executions.flatMap(execution => execution.sections.map(async section => {
     const historical = history.find(item => item.id === section.id)!;
-    const current: ExecutionManifest = { ...execution.manifest, sources: experiment.documents.filter(document => document.role === 'source'), config: config ?? execution.manifest.config, code_identity: executionCodeIdentity(), modules: Object.fromEntries(SECTIONS.map(name => [name, developmentModuleIdentity(name)])) as ExecutionManifest['modules'], prompts: Object.fromEntries(SECTIONS.map(name => [name, { id: 'development-baseline-v1', instruction: '' }])) as ExecutionManifest['prompts'] };
+    const current: ExecutionManifest = { ...execution.manifest, sources: experiment.documents.filter(document => document.role === 'source'), config: config ?? execution.manifest.config, code_identity: executionCodeIdentity(), modules: Object.fromEntries(SECTIONS.map(name => [name, developmentModuleIdentity(name)])) as ExecutionManifest['modules'], prompts: execution.manifest.settings_source && activePrompts ? activePrompts : Object.fromEntries(SECTIONS.map(name => [name, { id: 'development-baseline-v1', instruction: '' }])) as ExecutionManifest['prompts'] };
     const latest = history.find(item => item.section === section.section)!;
     const associations = await listEvaluationAssociations(experimentId, section.id);
     const evaluations = associations.map(item => {
@@ -132,14 +147,28 @@ export async function startExecution(experimentId: string, raw: StartExecutionIn
   for (const section of sections) await requireSectionAi(section);
   const sources = experiment.documents.filter(document => document.role === 'source');
   if (!sources.length || sources.length > 100 || sources.some(source => source.compatibility !== 'compatible' || hash(source.parsed) !== source.parsed_sha256)) throw new DevelopmentError(422, 'invalid_sources', 'Choose 1–100 unchanged compatible source snapshots before starting.');
-  let routes;
-  try { routes = freezeRoutes(input.config, sections); }
+  const reviewed: NonNullable<ExecutionManifest['reviewed_inputs']> = {};
+  for (const [key, runId] of Object.entries(input.reviewed_run_ids ?? {})) {
+    const section = key as ReviewedSection;
+    if (!sections.includes(section)) throw new DevelopmentError(422, 'unexpected_replay', 'Select only reviewed runs for the requested sections.');
+    if (runId) reviewed[section] = await freezeReviewedReplay(experiment.source_workspace_id, section, runId, sources);
+  }
+  const included = new Set(sections);
+  const includeDependencies = (section: DevelopmentSection) => {
+    if (reviewed[section as ReviewedSection]) return;
+    for (const dependency of SECTION_DEPENDENCIES[section]) { included.add(dependency); includeDependencies(dependency); }
+  };
+  sections.forEach(includeDependencies);
+  const settingsSource = input.settings_source ?? 'production';
+  let settings;
+  try { settings = await freezeGenerationSettings(input.config, [...included], settingsSource); }
   catch (error) { if (error instanceof NoRouteError) throw new DevelopmentError(409, 'route_unavailable', error.message); throw error; }
   const manifest: ExecutionManifest = {
-    revision: input.revision, target: input.target, config: input.config, references: referenceIdentities(experiment.documents), sources: structuredClone(sources), routes,
+    revision: input.revision, target: input.target, config: settings.config, references: referenceIdentities(experiment.documents), sources: structuredClone(sources), routes: settings.routes,
+    source_workspace_id: experiment.source_workspace_id, settings_source: settingsSource, production_stages: settings.production, reviewed_inputs: reviewed,
     code_identity: executionCodeIdentity(),
     modules: Object.fromEntries(SECTIONS.map(section => [section, developmentModuleIdentity(section)])) as ExecutionManifest['modules'],
-    prompts: Object.fromEntries(SECTIONS.map(section => [section, { id: 'development-baseline-v1', instruction: '' }])) as ExecutionManifest['prompts'],
+    prompts: await productionPrompts(experiment.source_workspace_id),
     prerequisites: {}, retry_policy: { http_max_attempts: 1, uncertain_resend: false, user_rerun: 'fresh_attempt_may_charge' },
   };
   return reserveExecution(experimentId, input.revision, sections, history => { bindPrerequisites(manifest, input, history); return manifest; }, input.cost_controls, actor);

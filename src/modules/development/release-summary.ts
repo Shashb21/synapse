@@ -4,9 +4,13 @@ import type { DevelopmentSection } from './schema';
 
 type Mode = 'single_pass' | 'standard';
 type CostSummary = { known_total: number | null; known_call_count: number; zero_cost_call_count: number; unknown_call_count: number; observed_trial_count: number; missing_call_history_count: number };
+type Spread = { min: number | null; max: number | null; range: number | null; observed_trial_count: number };
 type RepeatObservation = {
   trial_id: string;
   latency_ms: number | null;
+  observed_routes: { role: string | null; provider_id: string; model: string }[] | null;
+  precision: number | null;
+  recall: number | null;
   generation_cost_usd: {
     known_total: number | null;
     known_call_count: number;
@@ -18,7 +22,9 @@ type RepeatObservation = {
 };
 type SectionSummary = {
   trials: number;
-  latency_ms: { min: number | null; max: number | null; range: number | null; observed_trial_count: number };
+  latency_ms: Spread;
+  precision: Spread;
+  recall: Spread;
   cost_usd: CostSummary;
   provisional_reference: { matches: number; false_positives: number; misses: number };
   observations: RepeatObservation[];
@@ -44,6 +50,12 @@ function elapsed(startedAt: string | null | undefined, finishedAt: string | null
   const start = Date.parse(startedAt), finish = Date.parse(finishedAt);
   return Number.isFinite(start) && Number.isFinite(finish) && finish >= start ? finish - start : null;
 }
+function spread(values: (number | null)[]): Spread {
+  const observed = values.filter((value): value is number => value !== null);
+  const min = observed.length ? Math.min(...observed) : null;
+  const max = observed.length ? Math.max(...observed) : null;
+  return { min, max, range: min !== null && max !== null ? max - min : null, observed_trial_count: observed.length };
+}
 /** Stable study controls that must remain fixed across independently saved repeats. */
 function repeatControlIdentity(comparison: ComparisonResult): string {
   const controls = (side: ComparisonResult['left']) => ({
@@ -54,6 +66,8 @@ function repeatControlIdentity(comparison: ComparisonResult): string {
     prompts: side.execution.manifest.prompts,
     routes: side.execution.manifest.routes,
     prerequisites: side.execution.manifest.prerequisites,
+    reviewed_inputs: side.execution.manifest.reviewed_inputs,
+    settings_source: side.execution.manifest.settings_source,
   });
   const left = comparison.left;
   return canonical({
@@ -171,6 +185,11 @@ export function summarizePairedReleaseEvidence(trials: PairedReleaseEvidence[]):
         grouped.set(key, [...(grouped.get(key) ?? []), {
           trial_id: trial.trial_id,
           latency_ms: duration,
+          observed_routes: calls.length ? calls.filter(call => call.receipt || call.failure_accounting).map(call => ({
+            role: call.request.role ?? null, provider_id: call.route.actual.provider_id, model: call.route.actual.model,
+          })) : null,
+          precision: reference.precision.value,
+          recall: reference.recall.value,
           generation_cost_usd: {
             known_total: calls.length && known.length === costs.length ? known.reduce((sum, cost) => sum + cost, 0) : null,
             known_call_count: known.length,
@@ -188,9 +207,6 @@ export function summarizePairedReleaseEvidence(trials: PairedReleaseEvidence[]):
   for (const [key, unsorted] of grouped) {
     const [mode, section] = key.split(':') as [Mode, DevelopmentSection];
     const observations = [...unsorted].sort((a, b) => a.trial_id.localeCompare(b.trial_id));
-    const latencies = observations.flatMap(item => item.latency_ms === null ? [] : [item.latency_ms]);
-    const min = latencies.length ? Math.min(...latencies) : null;
-    const max = latencies.length ? Math.max(...latencies) : null;
     const costs = observations.flatMap(item => item.generation_cost_usd.known_total === null ? [] : [item.generation_cost_usd.known_total]);
     const knownCalls = observations.reduce((sum, item) => sum + item.generation_cost_usd.known_call_count, 0);
     const zeroCostCalls = observations.reduce((sum, item) => sum + item.generation_cost_usd.zero_cost_call_count, 0);
@@ -200,7 +216,9 @@ export function summarizePairedReleaseEvidence(trials: PairedReleaseEvidence[]):
     modes[mode] ??= {};
     modes[mode]![section] = {
       trials: trials.length,
-      latency_ms: { min, max, range: min === null || max === null ? null : max - min, observed_trial_count: latencies.length },
+      latency_ms: spread(observations.map(item => item.latency_ms)),
+      precision: spread(observations.map(item => item.precision)),
+      recall: spread(observations.map(item => item.recall)),
       cost_usd: { known_total: costs.length === observations.length ? costs.reduce((sum, cost) => sum + cost, 0) : null, known_call_count: knownCalls, zero_cost_call_count: zeroCostCalls, unknown_call_count: unknownCalls, observed_trial_count: observations.length - missingHistory, missing_call_history_count: missingHistory },
       provisional_reference: provisional,
       observations,

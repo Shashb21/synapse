@@ -338,3 +338,25 @@ it('keeps redacted reference snapshots current against unchanged raw provenance'
     expect(compareEvaluation(evaluation, { ...selection, references: [{ ...document, review_status: 'provisional' }] }).reasons).toContain('references_changed');
   }
 });
+
+it('freezes only blind source and answer evidence for the evaluator', async () => {
+  const f = await fixture();
+  const evaluation = (await (await create(f)).json()).evaluation;
+  const user = JSON.parse(evaluation.manifest.request.user);
+  expect(Object.keys(user).sort()).toEqual(['criteria', 'output_items', 'reference_items', 'section', 'sources', 'subjects']);
+  expect(user.sources[0]).toEqual({ id: f.source.id, blocks: [{ id: 'b1', text: quote }] });
+  expect(user.output_items[0].answer.statement).toBeTruthy();
+  expect(user.output_items[0].answer).not.toHaveProperty('critic_note');
+  expect(user.output_items[0].answer).not.toHaveProperty('verdict');
+  expect(evaluation.manifest.request.user).not.toContain(f.input.attempt_id);
+});
+
+it('computes unmatched ids from a valid empty set of model matches', async () => {
+  const f = await fixture(), document = await reference(f);
+  const evaluation = (await (await create(f, { reference_ids: [document.id], config: { sections: { gap_extraction: { method: 'reference' } } } })).json()).evaluation;
+  vi.spyOn(xaiGrok, 'complete').mockResolvedValue(JSON.stringify({ criteria: [], matches: [] }));
+  await progressEvaluation(evaluation.id); await progressEvaluation(evaluation.id);
+  const saved = await getEvaluation(f.e.id, evaluation.id);
+  expect(saved.result?.reference.unmatched_output_ids).toEqual(['candidate:0']);
+  expect(saved.result?.reference.unmatched_reference_ids).toEqual([`${document.id}:expected-1`]);
+});

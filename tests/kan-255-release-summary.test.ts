@@ -290,3 +290,14 @@ it.each([
     observation => observation.generation_cost_usd.zero_cost_call_count,
   )).toEqual([zeros, 0]);
 });
+
+it('reports per-trial observed provider routes, missing call history and repeated quality spread', () => {
+  const summary = summarizePairedReleaseEvidence([pair('repeat-1'), pair('repeat-2', { costs: [] })]);
+  expect(summary.modes.single_pass?.gap_extraction).toMatchObject({
+    precision: { min: 0.5, max: 0.5, range: 0, observed_trial_count: 2 },
+    observations: [
+      { observed_routes: [{ role: 'proposer', provider_id: savedRoute().actual.provider_id, model: savedRoute().actual.model }] },
+      { observed_routes: null },
+    ],
+  });
+});

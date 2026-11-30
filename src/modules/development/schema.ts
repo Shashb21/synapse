@@ -140,6 +140,7 @@ export type DevelopmentDocument = {
   parsed_at: string;
   source_workspace_id: string | null;
   source_file_id: string | null;
+  source_record_id?: string;
   section: DevelopmentSection | null;
   source_document_ids: string[];
   review_status: "not_applicable" | "unreviewed" | "provisional";
