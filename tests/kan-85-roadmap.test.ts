@@ -243,6 +243,46 @@ describe("KAN-85: dependencies are proposals a person reviews", () => {
     expect(plan.snapshot.fingerprint_code).toBe(fingerprintCode(planFingerprint(model.activities)));
   });
 
+  it("keeps a stale model estimate marked stale when only dependencies are rebuilt", async () => {
+    const [, b] = ids as [string, string];
+    const { row, meta } = await rowMeta(b);
+    const staleInputsKey = "[\"inputs before the tactic changed\"]";
+    await db()
+      .update(t.timelineActivities)
+      .set({
+        meta: {
+          ...meta,
+          inputs_key: staleInputsKey,
+          schedule_basis: { start: "model", end: "model", readout: null },
+        },
+      })
+      .where(eq(t.timelineActivities.id, row.id));
+
+    const { loadState } = await import("@/lib/iegp/store");
+    const overrides = (await db().select().from(t.timelineActivities)).map((activity) => ({
+      id: activity.id,
+      start_date: activity.start_date,
+      end_date: activity.end_date,
+      readout_date: activity.readout_date,
+      lane: activity.lane,
+      depends_on: (activity.depends_on as string[]) ?? [],
+      meta: activity.meta as never,
+    }));
+
+    const rebuilt = buildTimeline({
+      state: await loadState(),
+      placements: [],
+      overrides,
+      // The model answered a dependency question, but did not supply a date estimate.
+      dependencies: new Map([[b, { upstream: [] }]]),
+      anchor: ANCHOR,
+    });
+    const activity = rebuilt.activities.find((candidate) => candidate.id === b)!;
+
+    expect(activity.meta.estimate_stale).toBe(true);
+    expect(activity.meta.inputs_key).toBe(staleInputsKey);
+  });
+
   it("a date a person edits is no longer an estimate", async () => {
     const [, b] = ids as [string, string];
     const { row, meta } = await rowMeta(b);
@@ -259,6 +299,66 @@ describe("KAN-85: dependencies are proposals a person reviews", () => {
 });
 
 describe("KAN-85: inclusion, objective and outputs", () => {
+  it("does not treat a dependency answer as a refreshed model estimate", () => {
+    const state = buildSeed();
+    const tactic = state.tactics.find((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    )!;
+    const staleInputsKey = "[\"inputs before the tactic changed\"]";
+    const model = buildTimeline({
+      state,
+      placements: [],
+      overrides: [
+        {
+          id: `ACT-${tactic.id}`,
+          start_date: "2026-02-01",
+          end_date: "2026-08-01",
+          readout_date: null,
+          lane: "unprioritized",
+          depends_on: [],
+          meta: {
+            inputs_key: staleInputsKey,
+            schedule_basis: { start: "model", end: "model", readout: null },
+          },
+        },
+      ],
+      // Rebuilding only this activity's dependency proposal does not produce a date estimate.
+      dependencies: new Map([[`ACT-${tactic.id}`, { upstream: [] }]]),
+      anchor: ANCHOR,
+    });
+    const activity = model.activities.find((candidate) => candidate.tactic_id === tactic.id)!;
+
+    expect(activity.meta.estimate_stale).toBe(true);
+    expect(activity.meta.inputs_key).toBe(staleInputsKey);
+  });
+
+  it("does not forecast dates for completed tactics without historical dates", () => {
+    const state = buildSeed();
+    const tactic = state.tactics.find((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    )!;
+    tactic.status = "completed";
+
+    const model = buildTimeline({
+      state,
+      placements: [],
+      // Supplying an estimate simulates a caller attempting to schedule every tactic.
+      estimates: new Map([
+        [
+          `ACT-${tactic.id}`,
+          { start_offset_months: 1, duration_months: 6, readout_lag_months: 1, rationale: "Would be a forecast." },
+        ],
+      ]),
+      anchor: ANCHOR,
+    });
+
+    expect(model.activities.some((activity) => activity.tactic_id === tactic.id)).toBe(false);
+    expect(model.pending.find((activity) => activity.tactic_id === tactic.id)).toMatchObject({
+      meta: { inclusion: "completed" },
+      missing: ["duration"],
+    });
+  });
+
   it("classifies completed as historical, proposed as not yet in the plan, and lists cancelled ones", () => {
     expect(inclusionOf("completed")).toBe("completed");
     expect(inclusionOf("proposed")).toBe("proposed");

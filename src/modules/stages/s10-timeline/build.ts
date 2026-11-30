@@ -454,6 +454,9 @@ export function acceptedDependencies(saved: SavedActivity | null): string[] {
 /** Which schedule fields no human, saved row or design supplies, so a model must estimate them. */
 export function missingSchedule(candidate: TimelineCandidate): ScheduleField[] {
   if (candidate.saved) return [];
+  // Completed tactics belong to the historical record. A missing historical
+  // date remains explicit rather than becoming a model forecast.
+  if (candidate.tactic.status === "completed") return [];
   const missing: ScheduleField[] = [];
   if (!candidate.tactic.start_date) missing.push("start");
   if (candidate.design.duration_months === undefined) missing.push("duration");
@@ -523,7 +526,10 @@ export function buildTimeline(args: {
       });
       continue;
     }
-    const estimate = args.estimates?.get(candidate.id);
+    // Defend this lower-level boundary as well as missingSchedule(): callers
+    // may supply an estimate map directly, but completed work is historical
+    // and must not acquire a new forecast from it.
+    const estimate = candidate.tactic.status === "completed" ? undefined : args.estimates?.get(candidate.id);
     const tactic = candidate.tactic;
     const missing: ScheduleField[] = [];
 
@@ -681,9 +687,13 @@ export function buildTimeline(args: {
     const tactic = candidate.tactic;
     const savedMeta = candidate.saved?.meta ?? null;
     const currentKey = inputsKey(candidate);
-    const askedNow = args.dependencies?.has(id) === true || !candidate.saved;
     const savedKey = savedMeta?.inputs_key;
     const basisNow = { start: row.startSource, end: row.endSource, readout: readout ? row.readoutSource : null };
+    const hasModelEstimate = estimatedFields(basisNow).length > 0;
+    // Dependencies and dates are independent model outputs. A dependency answer
+    // does not make an earlier date estimate reflect the current inputs.
+    const estimateRefreshedNow = args.estimates?.has(id) === true;
+    const shouldRecordCurrentInputs = !candidate.saved || estimateRefreshedNow || !hasModelEstimate;
     const laneLocked = candidate.saved?.meta?.lane_locked === true;
     const savedLane = candidate.saved?.lane as TimelineBand | undefined;
     const details = activityDetails(candidate);
@@ -714,13 +724,12 @@ export function buildTimeline(args: {
         manual: candidate.saved?.meta?.manual === true,
         proposed_dependencies: proposalsOf(id),
         rejected_dependencies: savedMeta?.rejected_dependencies ?? [],
-        inputs_key: askedNow ? currentKey : (savedKey ?? ""),
+        inputs_key: shouldRecordCurrentInputs ? currentKey : (savedKey ?? ""),
         // A model estimate made from inputs that have since changed is out of date.
         estimate_stale:
-          !askedNow &&
-          savedKey !== undefined &&
-          savedKey !== currentKey &&
-          estimatedFields(basisNow).length > 0,
+          hasModelEstimate &&
+          !estimateRefreshedNow &&
+          (savedMeta?.estimate_stale === true || (savedKey !== undefined && savedKey !== currentKey)),
       },
     };
     placed.set(id, activity);
