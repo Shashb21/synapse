@@ -524,7 +524,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
           if (placement.references.length && !references.length) throw new TrustedApplicationError("Supporting references changed. Regenerate the suggestion.");
           const current = await currentPlacement(placement.gap_id);
           const currentScores = (current?.axis_scores as Record<string, number> | undefined) ?? {};
-          const locked = Boolean(current?.validated || current?.needs_review);
+          const locked = Boolean(current?.validated);
           const humanAxes = humanAxesOf(current);
           const humanBand = current?.human_band ?? false;
           const placedAlready =
@@ -546,11 +546,11 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
           const values = locked
             ? {
                 gap_id: placement.gap_id,
-                run_id: current!.needs_review ? ctx.run.id : current!.run_id,
+                run_id: current!.run_id,
                 axis_scores: { ...placement.axis_scores, ...currentScores },
-                suggested_band: current!.needs_review ? placement.suggested_band : current!.suggested_band,
-                suggested_rationale: current!.needs_review ? placement.rationale : current!.suggested_rationale,
-                suggested_references: current!.needs_review ? placement.references : current!.suggested_references,
+                suggested_band: current!.suggested_band,
+                suggested_rationale: current!.suggested_rationale,
+                suggested_references: current!.suggested_references,
                 band: current!.band,
                 validated: current!.validated,
                 needs_review: current!.needs_review,
@@ -578,6 +578,9 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
                       ? placement.suggested_band
                       : null,
                 validated: false,
+                needs_review: current?.needs_review ?? false,
+                review_reason: current?.review_reason ?? null,
+                review_event_id: current?.review_event_id ?? null,
                 rationale: humanBand ? (current?.rationale ?? null) : null,
                 actor_name: humanBand ? (current?.actor_name ?? null) : null,
                 actor_function: humanBand ? (current?.actor_function ?? null) : null,

@@ -13,12 +13,13 @@ export function applyEvidenceDeadline(
   schedule: {
     deadline: string | null | undefined;
     recordedReadout: string | null | undefined;
+    projectedReadout: string | null | undefined;
     projectedStart: string | null | undefined;
     duration: number;
     lag: number;
   },
 ): IdeationRecommendation {
-  const { deadline, recordedReadout, projectedStart, duration, lag } = schedule;
+  const { deadline, recordedReadout, projectedReadout, projectedStart, duration, lag } = schedule;
   if (!isDay(deadline)) {
     return { ...recommendation, deadline: { status: "unknown", explanation: "No precise evidence deadline is recorded." } };
   }
@@ -32,23 +33,28 @@ export function applyEvidenceDeadline(
       },
     };
   }
+  function assessProjection(readout: string, check: string): IdeationRecommendation {
+    const late = readout > deadline!;
+    return {
+      ...recommendation,
+      feasibility: {
+        ...recommendation.feasibility,
+        required_checks: [...new Set([...recommendation.feasibility.required_checks, check])],
+      },
+      deadline: {
+        status: late ? "late" : "conditional",
+        explanation: `Projected readout ${readout} is ${late ? "after" : "on or before"} the deadline ${deadline}. ${check}`,
+      },
+    };
+  }
+  if (isDay(projectedReadout)) {
+    return assessProjection(projectedReadout, "Confirm the proposed evidence availability date.");
+  }
   if (isDay(projectedStart) && Number.isSafeInteger(duration) && Number.isSafeInteger(lag) && duration > 0 && lag >= 0) {
     const latestMonth = (9999 - Number(projectedStart.slice(0, 4))) * 12 + 12 - Number(projectedStart.slice(5, 7));
     if (duration + lag <= latestMonth) {
       const readout = addMonths(addMonths(projectedStart, duration), lag);
-      const late = readout > deadline;
-      const check = "Confirm the proposed start, duration and readout lag.";
-      return {
-        ...recommendation,
-        feasibility: {
-          ...recommendation.feasibility,
-          required_checks: [...new Set([...recommendation.feasibility.required_checks, check])],
-        },
-        deadline: {
-          status: late ? "late" : "conditional",
-          explanation: `Projected readout ${readout} is ${late ? "after" : "on or before"} the deadline ${deadline}. ${check}`,
-        },
-      };
+      return assessProjection(readout, "Confirm the proposed start, duration and readout lag.");
     }
   }
   return {

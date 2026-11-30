@@ -135,8 +135,10 @@ export type TimelineActivity = {
     proposed_dependencies: ProposedDependency[];
     /** Upstream ids a person rejected: never proposed again for this activity. */
     rejected_dependencies: string[];
-    /** The inputs the model saw last: when they change, its proposals and estimates are asked again. */
+    /** Inputs associated with the saved date estimate. */
     inputs_key: string;
+    /** Inputs associated with the last dependency answer; null if none was requested. */
+    dependency_inputs_key: string | null;
     /** True when a model estimate was made from inputs that have since changed. */
     estimate_stale: boolean;
   };
@@ -240,6 +242,7 @@ export type SavedActivity = {
         proposed_dependencies?: ProposedDependency[];
         rejected_dependencies?: string[];
         inputs_key?: string;
+        dependency_inputs_key?: string | null;
         estimate_stale?: boolean;
         removed?: boolean;
         removed_reason?: string;
@@ -280,6 +283,23 @@ export function addMonths(iso: string, months: number): string {
   const lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
   date.setUTCDate(Math.min(day, lastDay));
   return date.toISOString().slice(0, 10);
+}
+
+/**
+ * Add months only when the resulting timeline date remains representable by
+ * the tactic-date contract. The public display helper above intentionally
+ * keeps its existing string-returning contract; the builder needs a
+ * reviewable failure instead of an extended ISO year such as +010000-01.
+ */
+function addMonthsWithinTacticRange(iso: string, months: number): string | null {
+  if (!Number.isSafeInteger(months) || months < 0) return null;
+  try {
+    const date = addMonths(iso, months);
+    return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null;
+  } catch (error) {
+    if (error instanceof RangeError) return null;
+    throw error;
+  }
 }
 
 export function monthsBetween(startIso: string, endIso: string): number {
@@ -428,6 +448,13 @@ export function inputsKey(candidate: TimelineCandidate): string {
   ]);
 }
 
+/** Read the dependency fingerprint, falling back to the shared key on older rows. */
+export function dependencyInputsKey(saved: SavedActivity | null): string | null {
+  const meta = saved?.meta;
+  if (meta?.dependency_inputs_key !== undefined) return meta.dependency_inputs_key;
+  return meta?.inputs_key ?? null;
+}
+
 /** True when a saved row predates KAN-85: its unlocked dependencies were a model's facts. */
 function legacyRow(saved: SavedActivity): boolean {
   return saved.meta?.inputs_key === undefined && saved.meta?.proposed_dependencies === undefined;
@@ -509,6 +536,18 @@ export function buildTimeline(args: {
   };
 
   const pending: PendingActivity[] = [];
+  const addPending = (candidate: TimelineCandidate, missing: ScheduleField[], reason: string) => {
+    const tactic = candidate.tactic;
+    pending.push({
+      ...activityDetails(candidate),
+      activity_id: candidate.id,
+      tactic_id: tactic.id,
+      ...(candidate.expansion ? {expansion_id: candidate.expansion.id, parent_activity_id: activityId(tactic.id), parent_tactic_name: candidate.parent_name, expansion_version: candidate.expansion.version, expansion_scope: candidate.expansion.scope} : {}),
+      tactic_name: tactic.name,
+      missing,
+      reason,
+    });
+  };
   const resolved = new Map<string, Resolved>();
   for (const candidate of candidates) {
     const saved = candidate.saved;
@@ -531,33 +570,39 @@ export function buildTimeline(args: {
     // Defend this lower-level boundary as well as missingSchedule(): callers
     // may supply an estimate map directly, but completed work is historical
     // and must not acquire a new forecast from it.
-    const estimate = candidate.tactic.status === "completed" ? undefined : args.estimates?.get(candidate.id);
+    const historical = candidate.tactic.status === "completed";
+    const estimate = historical ? undefined : args.estimates?.get(candidate.id);
     const tactic = candidate.tactic;
     const missing: ScheduleField[] = [];
 
-    const start = tactic.start_date ?? estimate?.start_date ?? (estimate?.start_offset_months !== undefined ? addMonths(anchor, estimate.start_offset_months) : null);
+    const estimatedStart = estimate?.start_offset_months !== undefined
+      ? addMonthsWithinTacticRange(anchor, estimate.start_offset_months)
+      : null;
+    const start = tactic.start_date ?? estimate?.start_date ?? estimatedStart;
     if (!start) missing.push("start");
-    const duration = candidate.design.duration_months ?? estimate?.duration_months ?? null;
+    const duration = historical ? null : (candidate.design.duration_months ?? estimate?.duration_months ?? null);
     if (duration === null) missing.push("duration");
-    const lag = candidate.design.readout_lag_months ?? estimate?.readout_lag_months ?? null;
+    const lag = historical ? null : (candidate.design.readout_lag_months ?? estimate?.readout_lag_months ?? null);
     if (lag === null && !tactic.evidence_available) missing.push("readout_lag");
 
     if (!start || duration === null || missing.length > 0) {
-      pending.push({
-        ...activityDetails(candidate),
-        activity_id: candidate.id,
-        tactic_id: tactic.id,
-        ...(candidate.expansion ? {expansion_id: candidate.expansion.id, parent_activity_id: activityId(tactic.id), parent_tactic_name: candidate.parent_name, expansion_version: candidate.expansion.version, expansion_scope: candidate.expansion.scope} : {}),
-        tactic_name: tactic.name,
-        missing,
-        reason: candidate.tactic.status === "completed"
+      addPending(candidate, missing, candidate.tactic.status === "completed"
           ? "Historical dates are incomplete. Record the missing dates from the completed work."
-          : estimate?.rationale ?? `No ${missing.map((field) => field.replace("_", " ")).join(", ")} yet. Date it by hand or review the scheduling inputs.`,
-      });
+          : estimatedStart === null && estimate?.start_offset_months !== undefined
+            ? "The projected start exceeds the supported calendar range. Record a valid schedule by hand."
+            : estimate?.rationale ?? `No ${missing.map((field) => field.replace("_", " ")).join(", ")} yet. Date it by hand or review the scheduling inputs.`);
       continue;
     }
-    const end = addMonths(start, duration);
-    const readout = tactic.evidence_available ?? addMonths(end, lag!);
+    const end = addMonthsWithinTacticRange(start, duration);
+    const readout = tactic.evidence_available ?? (end ? addMonthsWithinTacticRange(end, lag!) : null);
+    if (!end || !readout) {
+      addPending(
+        candidate,
+        end ? ["readout_lag"] : ["duration"],
+        "The projected dates exceed the supported calendar range. Record a valid schedule by hand.",
+      );
+      continue;
+    }
     const startSource: ScheduleSource = tactic.start_date ? "tactic" : "model";
     const endSource: ScheduleSource = candidate.design.duration_months !== undefined ? "design" : "model";
     const readoutSource: ScheduleSource = tactic.evidence_available
@@ -681,9 +726,21 @@ export function buildTimeline(args: {
         }),
       );
       if (gate && gate > start) {
+        const shiftedEnd = addMonthsWithinTacticRange(gate, row.duration!);
+        const shiftedReadout = row.readoutSource === "tactic"
+          ? readout
+          : shiftedEnd ? addMonthsWithinTacticRange(shiftedEnd, row.lag!) : null;
+        if (!shiftedEnd || !shiftedReadout) {
+          addPending(
+            row.candidate,
+            ["start"],
+            "The dependency-adjusted schedule exceeds the supported calendar range. Record a valid schedule by hand.",
+          );
+          continue;
+        }
         start = gate;
-        end = addMonths(gate, row.duration!);
-        if (row.readoutSource !== "tactic") readout = addMonths(end, row.lag!);
+        end = shiftedEnd;
+        readout = shiftedReadout;
       }
     }
     const reasons = upstream.filter((dependency) => dependency.reason);
@@ -729,6 +786,7 @@ export function buildTimeline(args: {
         proposed_dependencies: proposalsOf(id),
         rejected_dependencies: savedMeta?.rejected_dependencies ?? [],
         inputs_key: shouldRecordCurrentInputs ? currentKey : (savedKey ?? ""),
+        dependency_inputs_key: args.dependencies?.has(id) ? currentKey : dependencyInputsKey(candidate.saved),
         // A model estimate made from inputs that have since changed is out of date.
         estimate_stale:
           hasModelEstimate &&
@@ -745,7 +803,7 @@ export function buildTimeline(args: {
     [activity.start_date, activity.end_date, activity.readout_date].filter((date): date is string => Boolean(date)),
   );
   const windowStart = dates.length ? dates.slice().sort()[0]! : anchor;
-  const windowEnd = dates.length ? dates.slice().sort()[dates.length - 1]! : addMonths(anchor, 12);
+  const windowEnd = dates.length ? dates.slice().sort()[dates.length - 1]! : (addMonthsWithinTacticRange(anchor, 12) ?? anchor);
 
   const tacticById = new Map(args.state.tactics.map((tactic) => [tactic.id, tactic]));
   const removed: RemovedActivity[] = [];

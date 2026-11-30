@@ -229,6 +229,37 @@ describe("KAN-122 controlled recommendation contract",()=>{
     expect(output.gap_outcomes[0]!.status).toBe("no_timely_option");
   });
 
+  it.each([
+    ["2027-03-31", "late"],
+    ["2027-02-28", "conditional"],
+  ] as const)("uses the expansion's proposed readout %s as %s", async (readout, status) => {
+    const {ctx, state, gap, candidate} = setup("expansion");
+    state.objectives.find(objective => objective.id === gap.objective_id)!.evidence_needed_by = "2027-02-28";
+    Object.assign(candidate.expansion_scope!, {start_date: "2027-01-01", evidence_available: readout});
+    candidate.duration_months = 1;
+    candidate.readout_lag_months = 0;
+
+    const {output} = await ideationModule.run(ideationModule.inputSchema.parse({dry_run:true}), ctx);
+
+    expect(output.proposals[0]!.recommendation!.deadline).toMatchObject({status, explanation:expect.stringContaining(readout)});
+    expect(output.proposals[0]!.recommendation!.feasibility.required_checks).toContain("Confirm the proposed evidence availability date.");
+  });
+
+  it("uses an expansion's proposed readout even when its start is not yet scheduled", async () => {
+    const {ctx, state, gap, candidate} = setup("expansion");
+    state.objectives.find(objective => objective.id === gap.objective_id)!.evidence_needed_by = "2027-02-28";
+    Object.assign(candidate.expansion_scope!, {start_date: null, evidence_available: "2027-03-31"});
+    candidate.recommendation.deadline.status = "timely";
+
+    const {output} = await ideationModule.run(ideationModule.inputSchema.parse({dry_run:true}), ctx);
+
+    expect(output.proposals[0]!.recommendation!.deadline).toMatchObject({
+      status: "late",
+      explanation: expect.stringContaining("2027-03-31"),
+    });
+    expect(output.proposals[0]!.recommendation!.feasibility.required_checks).toContain("Confirm the proposed evidence availability date.");
+  });
+
   it("keeps the deadline unknown for new work with an unscheduled start", async () => {
     const {ctx, state, gap, candidate} = setup("new");
     state.objectives.find(objective => objective.id === gap.objective_id)!.evidence_needed_by = "2027-02-28";

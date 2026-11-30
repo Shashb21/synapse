@@ -2,6 +2,7 @@ import type { IegpState } from "@/lib/iegp/types";
 import { gaps, sources } from "@/lib/iegp/schema";
 import { eq, sql } from "drizzle-orm";
 import { db } from "@/modules/kernel/db";
+import { priorityPlacements } from "@/modules/kernel/schema";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import "@/modules";
 import { wipePlatform } from "@/modules/kernel/db";
@@ -233,6 +234,24 @@ describe("S8 on the model path", () => {
     for (const call of calls) {
       expect(call.body.axes).toContainEqual(expect.objectContaining({ id: "effort_cost", higher_is_priority: false }));
     }
+  });
+
+  it("replaces stale model-only working scores with current evidence", async () => {
+    const gapId = ids[0]!;
+    const previous = context(call => call.purpose === "priority-critic"
+      ? reviewed(reviewIdsOf(call)) : scored([gapId], {[X]: 80, [Y]: 80}));
+    const request = {...input(), gap_ids: [gapId], dry_run: false};
+    await prioritizationModule.run(request, previous.ctx);
+    await db().update(priorityPlacements).set({needs_review: true}).where(eq(priorityPlacements.gap_id, gapId));
+    const refreshed = context(call => call.purpose === "priority-critic"
+      ? reviewed(reviewIdsOf(call))
+      : {gaps: [{gap_id: gapId, scores: {[X]: null, [Y]: 20}, rationale: "Impact evidence is missing."}]});
+
+    await prioritizationModule.run(request, refreshed.ctx);
+
+    const saved = (await listPlacements()).find(row => row.gap_id === gapId)!;
+    expect(saved).toMatchObject({suggested_band: null, band: null, needs_review: true});
+    expect(saved.axis_scores).toEqual({[Y]: 20});
   });
 
   it("carries only supplied record references and the reasoning they support", async () => {

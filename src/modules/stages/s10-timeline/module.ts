@@ -25,6 +25,7 @@ import {
   acceptedDependencies,
   activityId,
   buildTimeline,
+  dependencyInputsKey,
   estimatedFields,
   inputsKey,
   missingSchedule,
@@ -115,6 +116,7 @@ const activitySchema = z.object({
     proposed_dependencies: z.array(z.object({ id: z.string(), reason: z.string() })).optional(),
     rejected_dependencies: z.array(z.string()).optional(),
     inputs_key: z.string().optional(),
+    dependency_inputs_key: z.string().nullable().optional(),
     estimate_stale: z.boolean().optional(),
   }),
 });
@@ -480,7 +482,7 @@ export const timelineModule: SynapseModule<TimelineInput, TimelineOutput> = {
       .filter(
         (candidate) =>
           candidate.saved?.meta?.depends_locked !== true &&
-          (!candidate.saved || candidate.saved.meta?.inputs_key !== inputsKey(candidate)),
+          dependencyInputsKey(candidate.saved) !== inputsKey(candidate),
       )
       .map((candidate) => candidate.id);
     const targets = candidates.filter((candidate) => missingSchedule(candidate).length > 0);

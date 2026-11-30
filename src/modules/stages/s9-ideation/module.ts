@@ -453,6 +453,7 @@ function parseTactic(raw: Record<string, unknown>, library: LibraryTactic[], sup
       ...(recommendationResult.success ? { recommendation: applyEvidenceDeadline(recommendationResult.data, {
         deadline,
         recordedReadout: kind === "reuse" ? existing?.evidence_available : null,
+        projectedReadout: scope?.evidence_available,
         projectedStart: scope?.start_date,
         duration,
         lag,
