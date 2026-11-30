@@ -183,13 +183,19 @@ describe('KAN-202 source-only stage lineage', () => {
 });
 
 describe('KAN-202 Standard production dialogue', () => {
-  it.each(['gap_extraction', 'tactic_extraction', 'matching_coverage', 'partial_splitting'] as const)('preserves three exchanges, explicit revision role and final judge for %s', async section => {
+  it.each([
+    ['gap_extraction', ['proposer', 'critic', 'reviser', 'critic', 'internal_judge']],
+    ['tactic_extraction', ['proposer', 'critic', 'reviser', 'internal_judge']],
+    ['matching_coverage', ['proposer', 'critic', 'reviser', 'critic', 'internal_judge']],
+    ['partial_splitting', ['proposer', 'critic', 'reviser', 'internal_judge']],
+  ] as const)('early-stops dialogue but runs the final judge after final evidence for %s', async (section, roles) => {
     const prerequisites = section === 'matching_coverage' ? await extracted() : section === 'partial_splitting' ? { matching_coverage: await mapped() } : {};
     const complete = scripted(section, { revise: true });
     const result = await executeDevelopmentSection({ section, sources: [source], prerequisites, mode: 'standard', recorder, complete });
     expect(result.generation_status).toBe('succeeded');
     expect(result.review_status).toBe('unreviewed');
-    expect(complete.mock.calls.map(([call]) => call.role)).toEqual(['proposer', 'critic', 'reviser', 'critic', 'critic', 'internal_judge']);
+    expect(complete.mock.calls.map(([call]) => call.role)).toEqual(roles);
+    expect(roles.at(-1)).toBe('internal_judge');
     expect(result.omitted_roles).toEqual([]);
   });
   it.each(['gap_extraction', 'tactic_extraction', 'matching_coverage', 'partial_splitting'] as const)('retains actual judge rejection for %s without a successful dependency', async section => {

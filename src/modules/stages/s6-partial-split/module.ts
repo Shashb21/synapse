@@ -264,7 +264,6 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
 
     // The kernel hands similar past reviewer decisions (worked examples, KAN-79) to the proposer; the critic and judge see them too.
     let reviewerHints = "";
-    let judgement: Judgement | null = null;
 
     /** One model answer for this gap, asked again while it is incomplete or invalid. */
     const askOne = async <T,>(args: {
@@ -351,20 +350,6 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
           } else if (critique && critique.verdict !== "keep") {
             current = await propose(round, current, critique.note);
           }
-          // The kernel's judge cannot call a model, so the model judge rules on the
-          // final revision here and the judge below only reports its ruling.
-          if (round === PROPOSER_CRITIC_EXCHANGES + 1) {
-            judgement = await askOne({
-              role: "internal_judge",
-              what: "split judgement",
-              system: SPLIT_JUDGE_SYSTEM,
-              purpose: "split-judge",
-              retryNote: "An earlier answer was incomplete. Return verdict, confidence and note.",
-              body: { proposal: promptProposal(current), last_critique: critique?.note },
-              parse: parseJudgement,
-            });
-            ctx.run.note("judge:model", judgement, `model judge: ${judgement.verdict}`);
-          }
           return [current];
         },
       },
@@ -398,14 +383,26 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
           }),
         );
       },
-      judge: ({ candidates }) =>
-        candidates.map((proposal) => {
-          const ruling: Judgement | null = isTestStub()
-            ? { verdict: "accept", confidence: 50, note: "Test stub: no model judge was called." }
-            : judgement;
-          if (!ruling) {
-            throw new Error(`The model judge never ruled on the split for ${gap.name}. Nothing was proposed; ${REMEDY}`);
-          }
+      judge: async ({ candidates, critiques }) => {
+        // The kernel can reach this boundary after every proposal was withdrawn.
+        // Do not manufacture a model request for a non-existent proposal.
+        if (candidates.length === 0) return [];
+        const ruling: Judgement = isTestStub()
+          ? { verdict: "accept", confidence: 50, note: "Test stub: no model judge was called." }
+          : await askOne({
+              role: "internal_judge",
+              what: "split judgement",
+              system: SPLIT_JUDGE_SYSTEM,
+              purpose: "split-judge",
+              retryNote: "An earlier answer was incomplete. Return verdict, confidence and note.",
+              body: {
+                proposal: promptProposal(candidates[0]!),
+                last_critique: critiques.find((critique) => critique.subject === gap.id)?.note,
+              },
+              parse: parseJudgement,
+            });
+        if (!isTestStub()) ctx.run.note("judge:model", ruling, `model judge: ${ruling.verdict}`);
+        return candidates.map((proposal) => {
           return {
             candidate: proposal,
             subject: proposal.parent_gap_id,
@@ -413,7 +410,8 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
             score: ruling.confidence,
             note: ruling.note,
           };
-        }),
+        });
+      },
     }, { kinds: ["residual_split"], text: `${gap.name} ${gap.statement}` });
 
     if (ctx.execution_policy === "single_pass") return {

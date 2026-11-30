@@ -354,6 +354,34 @@ describe("the locked agentic loop", () => {
     expect(outcome.metrics.find(metric => metric.name === "exchanges")!.value).toBe(1);
   });
 
+  it("runs an asynchronous final judge after the early-stop critic evidence", async () => {
+    const recorder = new RunRecorder({
+      workspace_id: "test",
+      stage: "S2",
+      module_id: "loop.test",
+      module_version: "1.0.0",
+      actor: { name: "Loop Test", function: "medical_affairs" },
+      input: {},
+    });
+    const events: string[] = [];
+
+    const outcome = await runAgenticCycle<Candidate>(fakeContext(recorder), "S2", {
+      subjectOf: (candidate) => candidate.id,
+      proposer: { local: () => [{ id: "candidate", text: "ready" }] },
+      critic: (candidates) => {
+        events.push("critic");
+        return candidates.map(candidate => ({ subject: candidate.id, verdict: "keep" as const, note: "final evidence", score: 90 }));
+      },
+      judge: async ({ candidates, critiques }) => {
+        events.push(`judge:${critiques[0]?.note}`);
+        return candidates.map(candidate => ({ candidate, subject: candidate.id, verdict: "accept" as const, score: 90, note: "accepted" }));
+      },
+    });
+
+    expect(events).toEqual(["critic", "judge:final evidence"]);
+    expect(outcome.accepted).toEqual([{ id: "candidate", text: "ready" }]);
+  });
+
   it("marks missing or ambiguous critic rows as incomplete current evidence instead of reusing another row", async () => {
     const recorder = new RunRecorder({
       workspace_id: "test",

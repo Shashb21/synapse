@@ -718,10 +718,6 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
     };
     // The kernel hands similar past reviewer decisions (worked examples, KAN-79) to the proposer; the critic and judge see them too.
     let reviewerHints = "";
-    // The model judge runs as soon as the proposer's last revision is in; the
-    // kernel's synchronous judge step then reports its decisions.
-    let decisions: Map<string, JudgeDecision> | null = null;
-
     const outcome = await runAgenticCycle<GapCandidate>(ctx, "S2", {
       subjectOf: (candidate) => candidate.id,
       proposer: {
@@ -763,17 +759,6 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
           }
           candidates = candidates.map(ground);
           candidates = reconcileSections(candidates, row => [row.statement, row.domain]);
-          if (round === PROPOSER_CRITIC_EXCHANGES + 1) {
-            const grounded = candidates.filter((candidate) => !candidate.citation_error);
-            decisions =
-              grounded.length === 0
-                ? new Map()
-                : await ctx.run.step(
-                    "judge:model",
-                    () => judgeWithModel(ctx, { candidates: grounded, critiques, planGaps, hints }),
-                    `${grounded.length} candidate(s) for the model judge`,
-                  );
-          }
           return candidates;
         },
       },
@@ -805,7 +790,7 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
           };
         });
       },
-      judge: ({ candidates, critiques }): JudgedCandidate<GapCandidate>[] => {
+      judge: async ({ candidates, critiques }): Promise<JudgedCandidate<GapCandidate>[]> => {
         if (isTestStub()) {
           return candidates.map((candidate) => ({
             candidate,
@@ -815,8 +800,14 @@ export const gapExtractModule: SynapseModule<GapExtractInput, GapExtractOutput> 
             note: candidate.citation_error ?? "Test stub: no model judge was called.",
           }));
         }
-        const decided = decisions;
-        if (!decided) throw new Error("The model judge did not run. Nothing was saved; " + REMEDY);
+        const grounded = candidates.filter((candidate) => !candidate.citation_error);
+        const decided = grounded.length === 0
+          ? new Map<string, JudgeDecision>()
+          : await ctx.run.step(
+              "judge:model",
+              () => judgeWithModel(ctx, { candidates: grounded, critiques, planGaps, hints: reviewerHints }),
+              `${grounded.length} candidate(s) for the model judge`,
+            );
         return candidates.map((candidate) => {
           if (candidate.citation_error) {
             return { candidate, subject: candidate.id, verdict: "reject", score: 0, note: candidate.citation_error };

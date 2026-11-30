@@ -65,7 +65,8 @@ export type AgenticCycle<C> = {
     local: (args: ProposerArgs<C>) => C[] | Promise<C[]>;
   };
   critic: (candidates: C[], round: number) => Promise<Critique[]> | Critique[];
-  judge: (args: { candidates: C[]; critiques: Critique[] }) => JudgedCandidate<C>[];
+  /** Runs after the kernel has obtained evidence for the final candidate revisions. */
+  judge: (args: { candidates: C[]; critiques: Critique[] }) => Promise<JudgedCandidate<C>[]> | JudgedCandidate<C>[];
 };
 
 export type AgenticRound = {
@@ -153,7 +154,7 @@ async function workedExamplesFor(ctx: ModuleContext, stage: StageId, learning: L
   }
 }
 
-type CriticObservation = Pick<Critique, "subject" | "score">;
+type CriticObservation = Pick<Critique, "subject" | "score" | "issues">;
 
 type CriticEvidence = {
   critiques: Critique[];
@@ -225,7 +226,10 @@ function normalizeCritiques<C>(candidates: C[], raw: Critique[], subjectOf: (can
 export function matchedCriticGain(first: CriticObservation[], last: CriticObservation[]): EvalScore | null {
   function scores(rows: CriticObservation[]) {
     const result = new Map<string, number>();
-    for (const row of rows) result.set(row.subject, result.has(row.subject) ? NaN : row.score);
+    for (const row of rows) {
+      const usable = !row.issues?.includes("critic_evidence_incomplete");
+      result.set(row.subject, result.has(row.subject) || !usable ? NaN : row.score);
+    }
     return result;
   }
   const start = scores(first);

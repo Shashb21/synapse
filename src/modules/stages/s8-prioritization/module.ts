@@ -167,9 +167,10 @@ function promptContext(args: {
 
 async function llmScores(
   ctx: ModuleContext,
-  args: Parameters<typeof promptContext>[0] & { gaps: PromptGap[]; retry: boolean },
+  args: Parameters<typeof promptContext>[0] & { gaps: PromptGap[]; retry: boolean; role: "proposer" | "reviser" },
 ): Promise<Map<string, Suggestion>> {
   const payload = (await ctx.complete({
+    role: args.role,
     system: PRIORITY_SYSTEM,
     user: JSON.stringify({
       ...promptContext(args),
@@ -212,6 +213,7 @@ async function llmReviews(
   },
 ): Promise<Map<string, Review>> {
   const payload = (await ctx.complete({
+    role: "critic",
     system: CRITIC_SYSTEM,
     user: JSON.stringify({
       ...promptContext(args),
@@ -355,6 +357,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
             ask: (missing, attempt) =>
               llmScores(ctx, {
                 ...shared(),
+                role: round === 1 ? "proposer" : "reviser",
                 retry: attempt > 1,
                 gaps: missing.map((id) => {
                   const gap = gapById.get(id)!;

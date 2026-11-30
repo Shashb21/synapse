@@ -125,7 +125,7 @@ afterEach(() => {
 });
 
 describe("KAN-263 extraction capture and reset replay", () => {
-  it.each(["S2", "S3"] as const)("%s replays all extraction roles and supplies real block IDs to persistence", async stage => {
+  it.each(["S2", "S3"] as const)("%s replays its early-stop extraction dialogue and supplies real block IDs to persistence", async stage => {
     vi.stubEnv("SYNAPSE_TEST_STUB_LLM", "0");
     const insert = vi.fn().mockResolvedValue(undefined);
     vi.spyOn(database, "db").mockReturnValue({
@@ -155,7 +155,9 @@ describe("KAN-263 extraction capture and reset replay", () => {
     await extractor.run({ dry_run: false }, context(stage, documents(false), "record", script));
     const fixture = buildDemoRecording(rows, interval, "2026-11-25T00:11:00Z");
     const purposes = rows.map(call => call.purpose);
-    expect(purposes.filter(purpose => purpose.endsWith("-critic"))).toHaveLength(3);
+    // The scripted critic keeps the first candidates, so no extra exchanges
+    // are useful. The final judge remains recorded and replayed.
+    expect(purposes.filter(purpose => purpose.endsWith("-critic"))).toHaveLength(1);
     const judge = stage === "S3" ? "tactic-judge" : "gap-judge";
     expect(purposes.some(purpose => purpose.startsWith(judge))).toBe(true);
     expect(rows[0]!.user_prompt).toContain("Original [block_id=SRC-021-B01] [block_id=block-1]");

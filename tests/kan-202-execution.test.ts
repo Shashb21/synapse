@@ -166,7 +166,17 @@ it.each(['single_pass', 'standard'] as const)('runs all four real stages through
   expect(result.evaluation_status).toBe('not_requested');
   expect(result.calls.every(c => c.status === 'succeeded' && c.receipt?.text)).toBe(true);
   expect(send).toHaveBeenCalledTimes(result.calls.length);
-  for (const script of Object.values(scripts)) expect(script.mock.calls.map(([r]) => r.role)).toEqual(mode === 'standard' ? ['proposer', 'critic', 'reviser', 'critic', 'critic', 'internal_judge'] : ['proposer']);
+  // A direct final critic is only needed when a final revision changed; early
+  // stop still reaches the kernel-managed judge with the latest evidence.
+  for (const script of Object.values(scripts)) {
+    const roles = script.mock.calls.map(([request]) => request.role);
+    if (mode === 'single_pass') expect(roles).toEqual(['proposer']);
+    else {
+      expect(roles.slice(0, 3)).toEqual(['proposer', 'critic', 'reviser']);
+      expect(roles.at(-1)).toBe('internal_judge');
+      expect(roles).toHaveLength(roles.includes('critic', 3) ? 5 : 4);
+    }
+  }
   expect(await sharedDb().execute(sql`select * from platform_settings order by key`)).toEqual(before);
   const calls = await sharedDb().execute(sql`select workspace_id from llm_calls where run_id in (select id from development_execution_sections where execution_id=${execution.id})`);
   expect(calls).toHaveLength(result.calls.length);
@@ -333,7 +343,7 @@ it.each(['standard', 'single_pass'] as const)('uses explicit actual role routes 
   const { sends } = providerScript(execution.id, { revise: mode === 'standard' });
   const completed = await finish(e.id, execution.id);
   expect(completed.generation_status).toBe('succeeded');
-  expect(completed.calls.map(c => [c.request.role, c.route.actual.provider_id, c.request.request.temperature])).toEqual(mode === 'standard' ? [['proposer', 'xai-grok', 0.3], ['critic', 'openai', 0.4], ['reviser', 'anthropic-claude', 0.5], ['critic', 'openai', 0.4], ['critic', 'openai', 0.4], ['internal_judge', 'google-gemini', 0.6]] : [['proposer', 'openai', 0.7]]);
+  expect(completed.calls.map(c => [c.request.role, c.route.actual.provider_id, c.request.request.temperature])).toEqual(mode === 'standard' ? [['proposer', 'xai-grok', 0.3], ['critic', 'openai', 0.4], ['reviser', 'anthropic-claude', 0.5], ['critic', 'openai', 0.4], ['internal_judge', 'google-gemini', 0.6]] : [['proposer', 'openai', 0.7]]);
   if (mode === 'standard') expect(completed.calls[2].route.actual_temperature).toBeNull();
   expect(sends.reduce((sum, mock) => sum + mock.mock.calls.length, 0)).toBe(completed.calls.length);
   expect(await snapshot()).toEqual(before);
