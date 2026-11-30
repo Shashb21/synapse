@@ -177,7 +177,8 @@ function subjectOf(row: Row): string {
   return row.gap_id;
 }
 
-function candidateSets(state: IegpState, input: MappingInput, development = false) {
+/** Select the exact gap and tactic scopes used for a mapping request. */
+export function mappingCandidateSets(state: IegpState, input: MappingInput, development = false) {
   const gaps = state.gaps.filter(
     (gap) =>
       (gapEligibleForMapping(gap.status) || (development && gap.status === "candidate")) &&
@@ -202,8 +203,8 @@ function candidateSets(state: IegpState, input: MappingInput, development = fals
   return { gaps, tactics };
 }
 
-type Gap = ReturnType<typeof candidateSets>["gaps"][number];
-type TacticRow = ReturnType<typeof candidateSets>["tactics"][number];
+type Gap = ReturnType<typeof mappingCandidateSets>["gaps"][number];
+type TacticRow = ReturnType<typeof mappingCandidateSets>["tactics"][number];
 
 const bearsOnGap = (mapping: TacticMapping) => mapping.coverage !== "not_relevant";
 const newAssignment = (mapping: TacticMapping) => bearsOnGap(mapping) && !mapping.review_only;
@@ -242,7 +243,7 @@ const pairKey = (gap_id: string, tactic_id: string) => `${gap_id}::${tactic_id}`
  */
 function localTableRows(state: IegpState, input: MappingInput): Row[] {
   if (!isTestStub()) throw new NoRouteError("Mapping has no rule-based fallback.");
-  const { gaps, tactics } = candidateSets(state, input);
+  const { gaps, tactics } = mappingCandidateSets(state, input);
   const covered = new Set(state.coverages.filter((c) => !c.expansion_id || c.overall !== "unassessed").map((c) => pairKey(c.gap_id, c.expansion_id ?? c.tactic_id)));
   const blocked = blockedPairs(state);
   return gaps.map((gap) => {
@@ -833,7 +834,7 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
   async run(input, ctx) {
     requireLlm(ctx, "Mapping");
     const { state } = (ctx.replay?.facts as Awaited<ReturnType<typeof freezeFacts>> | undefined) ?? await freezeFacts(input);
-    const { gaps, tactics } = candidateSets(state, input, ctx.execution_scope === "development" && ctx.replay?.evaluation === true);
+    const { gaps, tactics } = mappingCandidateSets(state, input, ctx.execution_scope === "development" && ctx.replay?.evaluation === true);
     const gapById = new Map(gaps.map((gap) => [gap.id, gap]));
     const describeGap = (id: string) => gapById.get(id)?.name ?? id;
     // The kernel hands similar past reviewer decisions (worked examples, KAN-79) to the proposer; the critic and judge see them too.
@@ -1128,7 +1129,7 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
   evals: {
     async reserveGold(facts, subject_ids) {
       const source = facts as Awaited<ReturnType<typeof freezeFacts>>;
-      const { gaps } = candidateSets(source.state, inputSchema.parse({ gap_ids: subject_ids }));
+      const { gaps } = mappingCandidateSets(source.state, inputSchema.parse({ gap_ids: subject_ids }));
       const ids = gaps.filter(gap => subject_ids.includes(gap.id)).map(gap => gap.id);
       const state = Object.fromEntries(Object.entries(source.state).map(([key, value]) =>
         [key, key === "gaps" ? gaps.filter(gap => ids.includes(gap.id))

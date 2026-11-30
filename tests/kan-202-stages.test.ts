@@ -307,6 +307,9 @@ describe('reviewed downstream production replay', () => {
       { ...snapshot, facts: { state: { ...state, tactics: [{ ...state.tactics[0], review_status: 'candidate' }] } } }]) {
       expect(() => validate(invalid)).toThrow();
     }
+    if (section === 'matching_coverage') {
+      expect(() => validate({ ...snapshot, input: { ...snapshot.input, expansion_ids: ['unknown-child'] } })).toThrow(/eligible/);
+    }
     const reviewed = validate(snapshot);
     const generate = scripted(section);
     const result = await executeDevelopmentSection({ section, sources: [document], reviewed, prerequisites: {},

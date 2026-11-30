@@ -1,10 +1,10 @@
 /** Admit explicitly selected, immutable downstream production facts from an owner's bound workspace. */
 import { z } from 'zod';
-import { countingCoverages, gapEligibleForMapping, tacticEligibleForMapping } from '@/lib/iegp/engine';
+import { countingCoverages, tacticEligibleForMapping } from '@/lib/iegp/engine';
 import type { IegpState } from '@/lib/iegp/types';
 import { originatingSnapshot, evidenceHash } from '@/modules/kernel/decision-replay';
 import { withAdminWorkspace } from '@/modules/workspaces/admin-context';
-import { kgMappingModule } from '@/modules/stages/s4-kg-mapping/module';
+import { kgMappingModule, mappingCandidateSets } from '@/modules/stages/s4-kg-mapping/module';
 import { partialSplitModule } from '@/modules/stages/s6-partial-split/module';
 import { DevelopmentError, type DevelopmentDocument } from './schema';
 import { SECTION_STAGES } from './execution-schema';
@@ -28,7 +28,7 @@ export function validateReviewedReplay(raw: unknown, workspace: string, section:
       snap.module_id !== implementation.id || snap.module_version !== implementation.version) return blocked('The originating workspace, stage or module differs.');
   if (snap.examples.length) return blocked('This snapshot used worked examples which Development cannot replay.');
   const state = snap.facts.state as IegpState;
-  if (!['sources','blocks','gaps','tactics','needs','need_gap_links','coverages','expansions'].every(key => Array.isArray(snap.facts.state[key]))) return blocked('The production snapshot lacks required plan records.');
+  if (!['sources','blocks','objectives','gaps','tactics','needs','need_gap_links','coverages','expansions'].every(key => Array.isArray(snap.facts.state[key]))) return blocked('The production snapshot lacks required plan records.');
   if (!sources.length || sources.some(doc => doc.origin !== 'workspace' || doc.source_workspace_id !== workspace || !doc.source_record_id)) return blocked('Import the workspace source files again to capture their original source identities.');
   const recordIds = new Set(sources.map(doc => doc.source_record_id));
   if (recordIds.size !== sources.length || state.sources.length !== recordIds.size || state.sources.some(source => !recordIds.has(source.id)) || state.blocks.some(block => !recordIds.has(block.source_id))) return blocked('The selected source files differ from the originating snapshot.');
@@ -42,8 +42,8 @@ export function validateReviewedReplay(raw: unknown, workspace: string, section:
   if (!input.success || snap.input.apply) return blocked('The originating stage input cannot be replayed read-only.');
   if (section === 'matching_coverage') {
     const selection = kgMappingModule.inputSchema.parse(input.data);
-    if (!state.gaps.some(g => !g.retired && gapEligibleForMapping(g.status) && (!selection.gap_ids?.length || selection.gap_ids.includes(g.id))) ||
-        !state.tactics.some(t => tacticEligibleForMapping(t) && (!selection.tactic_ids?.length || selection.tactic_ids.includes(t.id))))
+    const selected = mappingCandidateSets(state, selection);
+    if (!selected.gaps.length || !selected.tactics.length)
       return blocked('The selected snapshot has no eligible reviewed gaps or tactics.');
   } else {
     const id = partialSplitModule.inputSchema.parse(input.data).gap_id;

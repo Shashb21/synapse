@@ -80,7 +80,10 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
   const [copyMessage, setCopyMessage] = useState("");
   const root = `/api/admin/development/${draft.id}/executions`;
   const historyConfig = config && settingsSource === "production" && productionStages ? { ...config, stages: productionStages } : config;
-  const historyConfigJson = JSON.stringify(historyConfig);
+  const historyConfigJson = JSON.stringify({
+    ...historyConfig, settings_source: settingsSource,
+    reviewed_run_ids: Object.fromEntries(Object.entries(reviewedRuns).filter(([, id]) => id.trim())),
+  });
   const comparisonInputs = JSON.stringify([root, draft.revision, historyConfigJson]);
   // A result belongs to exactly one controls/source version, including during render.
   const metadata = historyMetadata.inputs === comparisonInputs ? historyMetadata.attempts : {};
@@ -220,7 +223,7 @@ export function DevelopmentExecution({ draft, disabled }: { draft: Experiment; d
   function prerequisites(target: DevelopmentSection | "all") {
     const required: DevelopmentSection[] = target === "matching_coverage" ? ["gap_extraction", "tactic_extraction"] : target === "partial_splitting" ? ["gap_extraction", "tactic_extraction", "matching_coverage"] : [];
     const result: Partial<Record<DevelopmentSection, { attempt_id: string; output_id: string }>> = {};
-    for (const section of required) { const attempt = latest(section); if (!attempt || attempt.status !== "succeeded" || !attempt.result || metadata[attempt.id]?.freshness.current === false) return null; result[section] = { attempt_id: attempt.id, output_id: attempt.result.output_id }; }
+    for (const section of required) { const attempt = latest(section); if (!attempt || attempt.status !== "succeeded" || !attempt.result || metadata[attempt.id]?.freshness.current !== true) return null; result[section] = { attempt_id: attempt.id, output_id: attempt.result.output_id }; }
     if (target === "partial_splitting") { const matching = latest("matching_coverage"); if (matching?.prerequisites.gap_extraction !== result.gap_extraction?.attempt_id || matching?.prerequisites.tactic_extraction !== result.tactic_extraction?.attempt_id) return null; }
     return result;
   }

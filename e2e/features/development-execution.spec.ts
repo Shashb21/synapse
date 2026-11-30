@@ -45,7 +45,14 @@ test("history shows frozen routes, unreviewed outputs and stale prerequisites", 
       const routeConfig = body.config.stages.gap_extraction.route;
       saved = { id: "run-1", experiment_id: "fixture", created_at: "2026-10-30", updated_at: "2026-10-30", generation_status: "succeeded", evaluation_status: "not_requested", error: null, manifest: { revision: body.revision, config: body.config, routes: Object.fromEntries(ids.map((id) => [id, { proposer: { requested: routeConfig, actual: { provider_id: routeConfig.provider_id, model: routeConfig.model, reason: null } } }])) }, sections: ids.map((id, index) => ({ id: `attempt-${index}`, section: id, status: index === 3 ? "not_applicable" : "succeeded", result: { output_id: String(index).repeat(64), output: { accepted: [], rejected: [] }, candidates: [{ statement: `output ${index}` }], reason: index === 3 ? "No eligible partial gaps" : null }, error: null, prerequisites: index === 2 ? { gap_extraction: "attempt-0", tactic_extraction: "attempt-1" } : {} })), calls: [] };
       await route.fulfill({ status: 202, json: { execution: saved } });
-    } else await route.fulfill({ json: { executions: saved ? [saved] : [], delivery: { available: true, reason: null } } });
+    } else {
+      const controls = JSON.parse(new URL(route.request().url()).searchParams.get("config") ?? "{}");
+      const current = controls.settings_source === "production";
+      const history = Object.fromEntries(ids.map((_, index) => [`attempt-${index}`, {
+        freshness: { current, reasons: current ? [] : ["generation_inputs_changed"] }, evaluations: [],
+      }]));
+      await route.fulfill({ json: { executions: saved ? [saved] : [], history, delivery: { available: true, reason: null } } });
+    }
   });
   await page.goto("/admin/development");
   await page.getByLabel("New experiment name").fill(name);
@@ -65,6 +72,15 @@ test("history shows frozen routes, unreviewed outputs and stale prerequisites", 
   await expect(execution.getByRole("alert")).toContainText("prerequisite changed");
   expect(posts).toBe(2);
   expect(rerunPayloads[0]?.prerequisites).toEqual({ gap_extraction: { attempt_id: "attempt-0", output_id: "0".repeat(64) }, tactic_extraction: { attempt_id: "attempt-1", output_id: "1".repeat(64) } });
+  const switched = page.waitForResponse(response => {
+    const params = new URL(response.url()).searchParams;
+    return response.url().includes("/executions?") && JSON.parse(params.get("config") ?? "{}").settings_source === "experimental";
+  });
+  await page.getByLabel("Generation settings").selectOption("experimental");
+  await switched;
+  await execution.getByRole("button", { name: "Rerun Matching and coverage" }).click();
+  await expect(execution.getByRole("alert")).toContainText("Prerequisites are missing or stale");
+  expect(posts).toBe(2);
   await page.reload();
   await page.getByRole("button", { name: `Open ${name}` }).click();
   await expect(execution.getByText("Partial splitting: not_applicable")).toBeVisible();

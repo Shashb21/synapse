@@ -59,11 +59,11 @@ function reviewedInput(manifest: ExecutionManifest, section: DevelopmentSection)
 }
 export type SectionFreshness = { current: boolean; reasons: ('newer_attempt' | 'generation_inputs_changed' | 'prerequisite_changed')[] };
 /** Compare a historical attempt with the latest attempts and current generation inputs. */
-export function sectionFreshness(attempt: SectionAttempt & { manifest: ExecutionManifest }, history: (SectionAttempt & { manifest: ExecutionManifest })[], current: ExecutionManifest): SectionFreshness {
+export function sectionFreshness(attempt: SectionAttempt & { manifest: ExecutionManifest }, history: (SectionAttempt & { manifest: ExecutionManifest })[], current: ExecutionManifest, unavailable?: ReadonlySet<DevelopmentSection>): SectionFreshness {
   const reasons = new Set<SectionFreshness['reasons'][number]>();
   const visit = (item: SectionAttempt & { manifest: ExecutionManifest }) => {
     if (history.find(row => row.section === item.section)?.id !== item.id) reasons.add('newer_attempt');
-    if (generationIdentity(item.manifest, item.section) !== generationIdentity(current, item.section)) reasons.add('generation_inputs_changed');
+    if (unavailable?.has(item.section) || generationIdentity(item.manifest, item.section) !== generationIdentity(current, item.section)) reasons.add('generation_inputs_changed');
     if (reviewedInput(item.manifest, item.section)) return;
     for (const dependency of SECTION_DEPENDENCIES[item.section]) {
       const latest = history.find(row => row.section === dependency);
@@ -103,23 +103,53 @@ export function evaluationBindings(config: ExecutionManifest['config'], document
   return { evaluator_identity: hash(config.evaluator), reference_identity: hash([...referenceIds].sort().map(id => available.get(id) ?? { id, missing: true })) };
 }
 /** Parse optional bounded owner-supplied execution controls for freshness. */
-export function historyConfig(request: Request): ExecutionManifest['config'] | undefined {
+export function historyConfig(request: Request) {
   const raw = new URL(request.url).searchParams.get('config');
   if (raw === null) return undefined;
   if (raw.length > 16000) throw new DevelopmentError(400, 'invalid_config', 'The history configuration is too large.');
-  return executionConfigSchema.parse(JSON.parse(raw));
+  return executionConfigSchema.safeExtend({
+    settings_source: startFields.shape.settings_source,
+    reviewed_run_ids: startFields.shape.reviewed_run_ids,
+  }).parse(JSON.parse(raw));
 }
 export type AttemptHistoryEvaluation = Omit<EvaluationAssociation, 'status'> & { status: EvaluationAssociation['status'] | import('./evaluation-store').EvaluationStatus; freshness: 'current' | 'outdated' | 'unavailable'; reasons: ('attempt_changed' | 'evaluator_changed' | 'references_changed')[]; profile_version?: number };
 export type AttemptHistoryMetadata = { freshness: SectionFreshness; evaluations: readonly AttemptHistoryEvaluation[] };
+/** Resolve each section separately so an unavailable route still leaves the saved history readable. */
+async function historySelection(controls: NonNullable<ReturnType<typeof historyConfig>>, workspace: string | null, sources: DevelopmentDocument[], sections: DevelopmentSection[]) {
+  const { settings_source, reviewed_run_ids, ...config } = controls;
+  if (!settings_source) return undefined;
+  const currentConfig = structuredClone(config);
+  const routes = {} as ExecutionManifest['routes'];
+  const reviewed: NonNullable<ExecutionManifest['reviewed_inputs']> = {};
+  const unavailable = new Set<DevelopmentSection>();
+  for (const section of sections) {
+    try {
+      const selected = await freezeGenerationSettings(config, [section], settings_source);
+      currentConfig.stages[section] = selected.config.stages[section];
+      routes[section] = selected.routes[section];
+      if (section === 'matching_coverage' || section === 'partial_splitting') {
+        const runId = reviewed_run_ids?.[section];
+        if (runId) reviewed[section] = await freezeReviewedReplay(workspace, section, runId, sources);
+      }
+    } catch (error) {
+      if (!(error instanceof NoRouteError || error instanceof DevelopmentError)) throw error;
+      unavailable.add(section);
+    }
+  }
+  return { fields: { config: currentConfig, settings_source, reviewed_inputs: reviewed, routes }, unavailable };
+}
 /** Compute owner history metadata using the current draft and optionally supplied controls. */
-export async function historyMetadata(experimentId: string, executions: Execution[], config?: ExecutionManifest['config']): Promise<Record<string, AttemptHistoryMetadata>> {
+export async function historyMetadata(experimentId: string, executions: Execution[], config?: ReturnType<typeof historyConfig>): Promise<Record<string, AttemptHistoryMetadata>> {
   const experiment = await getExperiment(experimentId);
   const history = await sectionHistory(experimentId);
   const durableEvaluations = await listAttemptEvaluations(experimentId, executions.flatMap(execution => execution.sections.map(section => section.id)));
-  const activePrompts = executions.some(item => item.manifest.settings_source) ? await productionPrompts(experiment.source_workspace_id) : null;
+  const sources = experiment.documents.filter(document => document.role === 'source');
+  const sections = [...new Set(history.map(attempt => attempt.section))];
+  const selection = config && await historySelection(config, experiment.source_workspace_id, sources, sections);
+  const activePrompts = (selection || executions.some(item => item.manifest.settings_source)) ? await productionPrompts(experiment.source_workspace_id) : null;
   const entries = await Promise.all(executions.flatMap(execution => execution.sections.map(async section => {
     const historical = history.find(item => item.id === section.id)!;
-    const current: ExecutionManifest = { ...execution.manifest, sources: experiment.documents.filter(document => document.role === 'source'), config: config ?? execution.manifest.config, code_identity: executionCodeIdentity(), modules: Object.fromEntries(SECTIONS.map(name => [name, developmentModuleIdentity(name)])) as ExecutionManifest['modules'], prompts: execution.manifest.settings_source && activePrompts ? activePrompts : Object.fromEntries(SECTIONS.map(name => [name, { id: 'development-baseline-v1', instruction: '' }])) as ExecutionManifest['prompts'] };
+    const current: ExecutionManifest = { ...execution.manifest, sources, config: config ?? execution.manifest.config, ...selection?.fields, code_identity: executionCodeIdentity(), modules: Object.fromEntries(SECTIONS.map(name => [name, developmentModuleIdentity(name)])) as ExecutionManifest['modules'], prompts: (selection || execution.manifest.settings_source) && activePrompts ? activePrompts : Object.fromEntries(SECTIONS.map(name => [name, { id: 'development-baseline-v1', instruction: '' }])) as ExecutionManifest['prompts'] };
     const latest = history.find(item => item.section === section.section)!;
     const associations = await listEvaluationAssociations(experimentId, section.id);
     const evaluations = associations.map(item => {
@@ -133,7 +163,7 @@ export async function historyMetadata(experimentId: string, executions: Executio
       return { ...item, freshness: evaluationFreshness(saved, expected), reasons };
     });
     const durable = durableEvaluations.filter(item => item.manifest.attempt_id === section.id).map(item => ({ id: item.id, experiment_id: item.experiment_id, attempt_id: item.manifest.attempt_id, output_id: item.manifest.output_id, profile_id: item.manifest.profile.id, profile_version: item.manifest.profile.version, evaluator_identity: hash(item.manifest.config.sections[item.manifest.section]), reference_identity: hash(item.manifest.references), reference_ids: item.manifest.references.map(reference => reference.id), status: item.status, created_at: item.created_at, freshness: 'unavailable' as const, reasons: [] }));
-    return [section.id, { freshness: sectionFreshness(historical, history, current), evaluations: [...durable, ...evaluations] }] as const;
+    return [section.id, { freshness: sectionFreshness(historical, history, current, selection?.unavailable), evaluations: [...durable, ...evaluations] }] as const;
   })));
   return Object.fromEntries(entries);
 }

@@ -26,4 +26,8 @@ export const evaluatorReplySchema = z.object({
 export type EvaluatorReply = z.infer<typeof evaluatorReplySchema>;
 
 /** New blind graders return one-to-one positive matches; version 1 keeps its original reply contract. */
-export const blindEvaluatorReplySchema = evaluatorReplySchema.partial({ unmatched_output_ids: true, unmatched_reference_ids: true });
+export const blindEvaluatorReplySchema = evaluatorReplySchema.extend({
+  // Historical adapters may still send these fields. Version 2 owns both complements.
+  unmatched_output_ids: z.unknown().optional().transform(() => undefined),
+  unmatched_reference_ids: z.unknown().optional().transform(() => undefined),
+});

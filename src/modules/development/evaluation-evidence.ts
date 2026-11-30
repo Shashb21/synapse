@@ -1,7 +1,8 @@
 /** Project frozen domain evidence into the blind grader's request. */
 import { z } from 'zod';
 import { COVERAGE_DIMENSIONS } from '@/lib/iegp/enums';
-import { judgementReferenceSchema } from '@/lib/iegp/judgement-references';
+import { expansionScopeSchema } from '@/lib/iegp/tactic-expansions';
+import { judgementReferenceSchema, suppliedJudgementRecords } from '@/lib/iegp/judgement-references';
 import type { EvaluationManifest } from './evaluation-store';
 import { evaluationOutputItems } from './evaluation-scoring';
 
@@ -29,14 +30,33 @@ const schemas = { gap_extraction: gap, tactic_extraction: tactic, matching_cover
 /** Keep source passages, allowable answer fields and the domain records needed to interpret mapping IDs. */
 export function blindEvaluationEvidence(manifest: EvaluationManifest, useRubric: boolean, useReference: boolean) {
   const { section, output } = manifest;
+  const items = evaluationOutputItems(manifest).map(item => ({ id: item.id, answer: schemas[section].parse(item.answer) }));
+  const gapIds = new Set<string>(), tacticIds = new Set<string>();
+  for (const { answer } of items) {
+    if ('mappings' in answer) {
+      gapIds.add(answer.gap_id);
+      for (const target of answer.mappings) tacticIds.add(target.tactic_id);
+    } else if ('addressed_tactic_ids' in answer) {
+      gapIds.add(answer.parent_gap_id);
+      for (const id of answer.addressed_tactic_ids) tacticIds.add(id);
+    }
+  }
+  const state = output.local_state;
+  const expansions = (state.expansions ?? []).filter(child => tacticIds.has(child.id)).map(child => {
+    tacticIds.add(child.tactic_id);
+    return { id: child.id, parent_tactic_id: child.tactic_id, status: child.status,
+      scope: Object.fromEntries(Object.entries(child.scope).filter(([key]) => Object.hasOwn(expansionScopeSchema.shape, key))) };
+  });
   const includeSubjects = section === 'matching_coverage' || section === 'partial_splitting';
   return {
     section, criteria: useRubric ? manifest.criteria : [],
-    sources: manifest.sources.map(source => ({ id: source.id, ...sourceBlocks.parse(source.parsed) })),
-    output_items: evaluationOutputItems(manifest).map(item => ({ id: item.id, answer: schemas[section].parse(item.answer) })),
+    sources: manifest.sources.map(source => ({ id: source.id, ...(source.source_record_id ? { source_record_id: source.source_record_id } : {}), ...sourceBlocks.parse(source.parsed) })),
+    output_items: items,
     subjects: includeSubjects ? {
-      gaps: output.local_state.gaps.map(({ id, name, statement, domain }) => ({ id, name, statement, domain })),
-      tactics: output.local_state.tactics.map(({ id, name, evidence_question, type, status }) => ({ id, name, evidence_question, type, status })),
+      expansions,
+      supporting_records: suppliedJudgementRecords(state, [...gapIds]).map(({ entity_type, entity_id, title, excerpt }) => ({ entity_type, entity_id, title, excerpt })),
+      gaps: state.gaps.filter(gap => gapIds.has(gap.id)).map(({ id, name, statement, domain }) => ({ id, name, statement, domain })),
+      tactics: state.tactics.filter(tactic => tacticIds.has(tactic.id)).map(({ id, name, evidence_question, type, status }) => ({ id, name, evidence_question, type, status })),
     } : {},
     reference_items: useReference ? manifest.reference_items : [],
   };
