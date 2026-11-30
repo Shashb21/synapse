@@ -91,22 +91,29 @@ export function promptBlockId(section: ExtractionSection | undefined, id: string
 
 /** Map citation-normalized offsets back to the original source characters. */
 function quotationRange(source: string, quote: string): [number, number] | undefined {
-  const needle = normalize(quote);
-  if (!needle) return undefined;
-  const exact = source.indexOf(quote);
-  if (exact >= 0) return [exact, exact + quote.length];
+  const trimmedQuote = quote.trim();
+  if (!trimmedQuote) return undefined;
+  const exact = source.indexOf(trimmedQuote);
+  if (exact >= 0) return [exact, exact + trimmedQuote.length];
 
-  const match = normalize(source).indexOf(needle);
+  // Live citation validation preserves case when collapsing whitespace.
+  // Development also accepts citations that match case-insensitively.
+  const collapsedSource = source.replace(/\s+/g, " ");
+  const collapsedQuote = trimmedQuote.replace(/\s+/g, " ");
+  const caseSensitiveMatch = collapsedSource.indexOf(collapsedQuote);
+  const foldCase = caseSensitiveMatch < 0;
+  const needle = foldCase ? collapsedQuote.toLowerCase() : collapsedQuote;
+  const match = foldCase ? collapsedSource.toLowerCase().indexOf(needle) : caseSensitiveMatch;
   if (match < 0) return undefined;
-  // Normalization collapses whitespace and lowercasing can expand a Unicode
-  // character. Walk the original spans to recover the exact source offsets.
+
+  // Walk the original spans to account for collapsed whitespace and Unicode
+  // characters whose length changes when lowercased.
   let offset = 0;
   let start = 0;
   for (const span of source.matchAll(/\s+|\S/gu)) {
     const value = span[0];
-    const whitespace = /^\s/.test(value);
-    if (whitespace && span.index === 0) continue;
-    const next = offset + (whitespace ? 1 : value.toLowerCase().length);
+    const width = /^\s/.test(value) ? 1 : (foldCase ? value.toLowerCase() : value).length;
+    const next = offset + width;
     if (offset <= match && match < next) start = span.index;
     if (next >= match + needle.length) return [start, span.index + value.length];
     offset = next;

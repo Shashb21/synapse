@@ -51,6 +51,17 @@ describe("complete gap and tactic extraction", () => {
     },
   );
 
+  it.each([
+    ["Earlier context: RESPONSE RATE is pending.", "Later context: Response\nrate was reported.", "Response rate"],
+    ["Earlier context: Response\nrate is pending.", "Later context: Response rate was reported.", "  Response rate  "],
+  ])("prefers the live citation match over weaker occurrences near %s", (earlier, later, quote) => {
+    const source = `${earlier}\n${"x".repeat(2_000)}\n${later}`;
+    const excerpt = quotedSourceExcerpt(source, quote, 1_600);
+    expect(excerpt).toContain(later);
+    expect(excerpt).not.toContain(earlier);
+    expect(excerpt.length).toBe(1_600);
+  });
+
   it("starts an oversized quotation at its source and bounds a missing quotation's fallback", () => {
     const quote = "Late finding: " + "y".repeat(2_000);
     expect(quotedSourceExcerpt("x".repeat(2_000) + quote, quote, 100)).toBe(quote.slice(0, 100));
