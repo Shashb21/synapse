@@ -92,6 +92,7 @@ test('experiment route and budget interactions preserve effective live settings'
   // Act: deliberately change every requested experiment choice from the UI defaults.
   const execution = page.getByRole('region', { name: 'Execution', exact: true });
   await execution.getByLabel('Execution mode').selectOption('single_pass');
+  await execution.getByLabel('Generation settings').selectOption('experimental');
   const section = execution.locator('details').filter({ has: page.locator('summary', { hasText: /^Gap extraction route and roles$/ }) });
   await section.locator('summary').click();
   const providerSelect = section.getByRole('combobox', { name: 'Provider', exact: true });
