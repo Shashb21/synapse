@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { COVERAGE_DIMENSIONS } from '@/lib/iegp/enums';
 import { expansionScopeSchema } from '@/lib/iegp/tactic-expansions';
 import { judgementReferenceSchema, suppliedJudgementRecords } from '@/lib/iegp/judgement-references';
+import { partialSplitEvidence } from '@/modules/stages/s6-partial-split/module';
 import type { EvaluationManifest } from './evaluation-store';
 import { evaluationOutputItems } from './evaluation-scoring';
 
@@ -27,8 +28,13 @@ const split = z.object({
 });
 const schemas = { gap_extraction: gap, tactic_extraction: tactic, matching_coverage: mapping, partial_splitting: split };
 
+/** Historical snapshots may include fields outside the public scope contract. */
+function allowedScope(scope: object) {
+  return Object.fromEntries(Object.entries(scope).filter(([key]) => Object.hasOwn(expansionScopeSchema.shape, key)));
+}
+
 /** Keep source passages, allowable answer fields and the domain records needed to interpret mapping IDs. */
-export function blindEvaluationEvidence(manifest: EvaluationManifest, useRubric: boolean, useReference: boolean) {
+export function blindEvaluationEvidence(manifest: Pick<EvaluationManifest, 'section' | 'output' | 'sources' | 'criteria' | 'reference_items'>, useRubric: boolean, useReference: boolean) {
   const { section, output } = manifest;
   const items = evaluationOutputItems(manifest).map(item => ({ id: item.id, answer: schemas[section].parse(item.answer) }));
   const gapIds = new Set<string>(), tacticIds = new Set<string>();
@@ -42,10 +48,20 @@ export function blindEvaluationEvidence(manifest: EvaluationManifest, useRubric:
     }
   }
   const state = output.local_state;
+  const gaps = state.gaps.filter(gap => gapIds.has(gap.id));
+  // Isolated S6 runs receive only assessed, relevant coverage from the generated prerequisite.
+  const splitState = section === 'partial_splitting' && output.prerequisite_ids.matching_coverage
+    ? { ...state, coverages: state.coverages.filter(row => row.overall !== 'not_relevant' && row.overall !== 'unassessed') } : state;
+  const splitEvidence = section === 'partial_splitting' ? gaps.map(gap => {
+    const facts = partialSplitEvidence(splitState, gap);
+    return { ...facts, mapped_tactics: facts.mapped_tactics.map(tactic => ({
+      ...tactic, expansion_scope: tactic.expansion_scope ? allowedScope(tactic.expansion_scope) : null,
+    })) };
+  }) : undefined;
   const expansions = (state.expansions ?? []).filter(child => tacticIds.has(child.id)).map(child => {
     tacticIds.add(child.tactic_id);
     return { id: child.id, parent_tactic_id: child.tactic_id, status: child.status,
-      scope: Object.fromEntries(Object.entries(child.scope).filter(([key]) => Object.hasOwn(expansionScopeSchema.shape, key))) };
+      scope: allowedScope(child.scope) };
   });
   const includeSubjects = section === 'matching_coverage' || section === 'partial_splitting';
   return {
@@ -53,9 +69,9 @@ export function blindEvaluationEvidence(manifest: EvaluationManifest, useRubric:
     sources: manifest.sources.map(source => ({ id: source.id, ...(source.source_record_id ? { source_record_id: source.source_record_id } : {}), ...sourceBlocks.parse(source.parsed) })),
     output_items: items,
     subjects: includeSubjects ? {
-      expansions,
+      expansions, ...(splitEvidence ? { split_evidence: splitEvidence } : {}),
       supporting_records: suppliedJudgementRecords(state, [...gapIds]).map(({ entity_type, entity_id, title, excerpt }) => ({ entity_type, entity_id, title, excerpt })),
-      gaps: state.gaps.filter(gap => gapIds.has(gap.id)).map(({ id, name, statement, domain }) => ({ id, name, statement, domain })),
+      gaps: gaps.map(({ id, name, statement, domain }) => ({ id, name, statement, domain })),
       tactics: state.tactics.filter(tactic => tacticIds.has(tactic.id)).map(({ id, name, evidence_question, type, status }) => ({ id, name, evidence_question, type, status })),
     } : {},
     reference_items: useReference ? manifest.reference_items : [],

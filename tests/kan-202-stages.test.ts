@@ -1,8 +1,9 @@
 /** Real-stage experiment proofs use Arrange / Act / Assert and scripted completions. */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { blindEvaluationEvidence } from '@/modules/development/evaluation-evidence';
 import { executionConfigSchema } from '@/modules/development/execution-schema';
 import { validateReviewedReplay } from '@/modules/development/reviewed-replay';
-import { developmentModuleIdentity, executeDevelopmentSection } from '@/modules/development/stage-execution';
+import { developmentModuleIdentity, developmentOutputIdentity, executeDevelopmentSection } from '@/modules/development/stage-execution';
 import { canonicalParsedJson, sha256 } from '@/modules/development/documents';
 import type { DevelopmentDocument } from '@/modules/development/schema';
 import type { JsonCompletion, RunHandle } from '@/modules/kernel/contracts';
@@ -141,6 +142,44 @@ describe('KAN-202 source-only stage lineage', () => {
     await expect(mapped({ badReference: true })).resolves.toMatchObject({ generation_status: 'rejected', reason: expect.stringContaining('references'), candidates: [] });
     await expect(mapped({ badTactic: true })).rejects.toThrow(/complete/);
     await expect(executeDevelopmentSection({ section: 'partial_splitting', sources: [source], prerequisites: { matching_coverage: await mapped() }, mode: 'single_pass', recorder, complete: scripted('partial_splitting', { badTactic: true }) })).rejects.toThrow(/complete/);
+  });
+  it.each([false, true])('retains unresolved S4 citation errors until the row is repaired (repair=%s)', async repair => {
+    const invalid = scripted('matching_coverage', { badReference: true });
+    const valid = scripted('matching_coverage');
+    const complete = vi.fn<JsonCompletion>()
+      .mockImplementationOnce(invalid)
+      .mockResolvedValueOnce({ rows: [] })
+      .mockImplementation(repair ? valid : async () => ({ rows: [] }));
+    const result = await executeDevelopmentSection({ section: 'matching_coverage', sources: [source],
+      prerequisites: await extracted(), mode: 'single_pass', recorder, complete });
+    expect(complete).toHaveBeenCalledTimes(3);
+    expect(result.generation_status).toBe(repair ? 'succeeded' : 'rejected');
+    expect(result.candidates).toHaveLength(repair ? 1 : 0);
+    if (!repair) expect(result.reason).toMatch(/references/);
+  });
+  it('shows the blind split grader all mapped scopes and only the parent gap’s evidence needs', async () => {
+    const mapping = await mapped();
+    const state = mapping.local_state;
+    const parent = state.gaps[0];
+    state.needs[0].comparator = 'usual care';
+    state.needs.push({ ...state.needs[0], id: 'unrelated', comparator: 'NOT_IN_GRADER' });
+    state.tactics.push({ ...state.tactics[0], id: 'additional', name: 'Comparator study', comparator: 'usual care' });
+    const extra = structuredClone(state.coverages[0]);
+    extra.tactic_id = 'additional';
+    extra.dimensions.comparator = { ...extra.dimensions.comparator, value: 'yes', rationale: 'Direct comparison.' };
+    Object.assign(extra, { critic_note: 'NOT_IN_GRADER' });
+    state.coverages.push(extra);
+    mapping.output_id = developmentOutputIdentity(mapping);
+    const output = await executeDevelopmentSection({ section: 'partial_splitting', sources: [source],
+      prerequisites: { matching_coverage: mapping }, mode: 'single_pass', recorder, complete: scripted('partial_splitting') });
+    expect(output.candidates[0].addressed_tactic_ids).not.toContain('additional');
+    const evidence = blindEvaluationEvidence({ section: 'partial_splitting', output, sources: [source], criteria: [], reference_items: [] }, true, false);
+    expect(evidence.subjects).toMatchObject({ split_evidence: [{
+      gap: { id: parent.id }, evidence_needs: [expect.objectContaining({ comparator: 'usual care' })],
+      mapped_tactics: expect.arrayContaining([expect.objectContaining({ id: 'additional', comparator: 'usual care',
+        coverage: expect.objectContaining({ dimensions: expect.objectContaining({ comparator: { value: 'yes', rationale: 'Direct comparison.' } }) }) })]),
+    }] });
+    expect(JSON.stringify(evidence)).not.toContain('NOT_IN_GRADER');
   });
   it('refuses fabricated supplied-record citations for not_relevant S4 mappings', async () => {
     await expect(mapped({ coverage: 'not_relevant', badReference: true })).resolves.toMatchObject({ generation_status: 'rejected', reason: expect.stringContaining('references'), candidates: [] });

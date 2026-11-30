@@ -4,16 +4,15 @@ import { hasExtractionCitation } from './citations';
 import { buildBlankWorkspace } from '@/lib/iegp/blank';
 import { countingCoverages, unlocked } from '@/lib/iegp/engine';
 import { EVIDENCE_DOMAINS, TACTIC_STATUSES, TACTIC_TYPES } from '@/lib/iegp/enums';
-import { inspectSuppliedJudgementReferences, suppliedJudgementRecords, judgementReferenceSchema } from '@/lib/iegp/judgement-references';
+import { judgementReferenceSchema } from '@/lib/iegp/judgement-references';
 import type { IegpState } from '@/lib/iegp/types';
 import type { JsonCompletion, ModuleContext, ModuleResult, RunHandle, ResolvedRoute } from '@/modules/kernel/contracts';
 import type { ReviewedReplay } from './reviewed-replay';
-import { IncompleteAnswerError } from '@/modules/kernel/stage-errors';
 import { revisionCompletion, withPromptVariant } from '@/modules/kernel/prompt-variant';
 import type { ParsedDocumentRecord } from '@/modules/stages/s1-parse/module';
 import { gapExtractModule } from '@/modules/stages/s2-gap-extract/module';
 import { tacticExtractModule } from '@/modules/stages/s3-tactic-extract/module';
-import { kgMappingModule, InvalidMappingCitation, developmentMappingCoverages, mappingTableRowSchema, type MappingTableRow } from '@/modules/stages/s4-kg-mapping/module';
+import { kgMappingModule, IncompleteMappingCitation, InvalidMappingCitation, developmentMappingCoverages, mappingTableRowSchema, type MappingTableRow } from '@/modules/stages/s4-kg-mapping/module';
 import { partialSplitModule } from '@/modules/stages/s6-partial-split/module';
 import { canonicalParsedJson, sha256 } from './documents';
 import { DevelopmentError, type DevelopmentDocument, type DevelopmentSection } from './schema';
@@ -184,7 +183,6 @@ export async function executeDevelopmentSection(args: ExecuteDevelopmentSectionI
     state.tactics = structuredClone(args.prerequisites.tactic_extraction!.local_state.tactics);
   } else if (args.section === 'partial_splitting') state = structuredClone(args.prerequisites.matching_coverage!.local_state);
   const modelOutputs: DevelopmentSectionResult['model_outputs'] = [];
-  let invalidReferences = false;
   const complete: JsonCompletion = async request => {
     if (!request.role) throw new Error('Experiment completions require an explicit originating role.');
     if (mode === 'single_pass' && request.role !== 'proposer') throw new Error('Single pass cannot invoke omitted roles.');
@@ -203,12 +201,6 @@ export async function executeDevelopmentSection(args: ExecuteDevelopmentSectionI
           modelOutputs.push({ request: structuredClone(actual), response: structuredClone(response) });
           throw new InvalidMappingCitation('Mapping references must contain valid supplied-record citations.');
         }
-        invalidReferences = parsed.data.rows.some(row => {
-          if (typeof row.gap_id !== 'string') return false;
-          const supplied = suppliedJudgementRecords(state, [row.gap_id]);
-          return row.mappings.some(mapping => (mapping.coverage !== 'not_relevant' || Boolean(mapping.references?.length))
-            && !inspectSuppliedJudgementReferences(supplied, mapping.references).length);
-        });
       }
     }
     modelOutputs.push({ request: structuredClone(actual), response: structuredClone(response) });
@@ -262,7 +254,7 @@ export async function executeDevelopmentSection(args: ExecuteDevelopmentSectionI
       }
     }
   } catch (error) {
-    if (!(error instanceof InvalidMappingCitation) && !(error instanceof IncompleteAnswerError && invalidReferences) && !(error instanceof DevelopmentError && error.code === 'invalid_citation')) throw error;
+    if (!(error instanceof InvalidMappingCitation) && !(error instanceof IncompleteMappingCitation) && !(error instanceof DevelopmentError && error.code === 'invalid_citation')) throw error;
     status = 'rejected';
     reason = error.message;
     rawResult = { output: { rejected: true }, summary: reason };

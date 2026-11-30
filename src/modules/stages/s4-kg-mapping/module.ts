@@ -11,6 +11,7 @@ import { newId, nowIso } from "@/modules/kernel/ids";
 import { registerModule } from "@/modules/kernel/registry";
 import { PROPOSER_CRITIC_EXCHANGES, runAgenticCycle, type Critique } from "@/modules/kernel/agentic";
 import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
+import { IncompleteAnswerError } from "@/modules/kernel/stage-errors";
 import { modelRows } from "@/modules/kernel/model-rows";
 import { NoRouteError } from "@/modules/llm/provider";
 import type { ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
@@ -308,10 +309,10 @@ function parseProposedRow(
   staleTactics: string[],
   supplied: ReturnType<typeof suppliedJudgementRecords>,
   /** Told why a row is rejected, so the next attempt can say so (KAN-66). */
-  onReject: (reason: string) => void = () => {},
+  onReject: (reason: string, invalidCitation?: boolean) => void = () => {},
 ): Row | null {
-  const reject = (reason: string): null => {
-    onReject(reason);
+  const reject = (reason: string, invalidCitation = false): null => {
+    onReject(reason, invalidCitation);
     return null;
   };
   const status = mappingStatusSchema.safeParse(raw.mapping_status);
@@ -341,7 +342,7 @@ function parseProposedRow(
     }
     const references = inspectSuppliedJudgementReferences(supplied, item.references);
     if (!references.length && (coverage.data !== "not_relevant" || (item.references !== undefined && (!Array.isArray(item.references) || item.references.length > 0)))) {
-      return reject(`supporting references for ${tactic.id} must cite only supplied records for this gap.`);
+      return reject(`supporting references for ${tactic.id} must cite only supplied records for this gap.`, true);
     }
     mappings.push({
       tactic_id: tactic.id,
@@ -481,6 +482,7 @@ function promptGap(shared: Shared, gapId: string, targets: TacticRow[]) {
 async function llmProposals(
   shared: Shared,
   args: { gapIds: string[]; tactics: TacticRow[]; previous: Map<string, Row>; objections: Map<string, string>; retry: boolean },
+  citationErrors: Map<string, string>,
 ): Promise<Map<string, Row>> {
   const payload = await shared.ctx.complete({
     role: args.previous.size ? "reviser" : "proposer",
@@ -512,8 +514,14 @@ async function llmProposals(
     problems: shared.rejections, report: details => shared.ctx.run.note("answer:invalid", details),
   })) {
     const row = parseProposedRow(raw, shared.gapById.get(id)!, args.tactics, shared.input.max_per_gap, shared.blocked, staleFor(shared, id, args.tactics),
-      suppliedJudgementRecords(shared.state, [id]), reason => shared.rejections.set(id, reason));
-    if (row) map.set(id, row);
+      suppliedJudgementRecords(shared.state, [id]), (reason, invalidCitation) => {
+        shared.rejections.set(id, reason);
+        if (invalidCitation) citationErrors.set(id, reason);
+      });
+    if (row) {
+      citationErrors.delete(id);
+      map.set(id, row);
+    }
   }
   return map;
 }
@@ -545,13 +553,19 @@ async function completeProposals(
       if (!row) return [];
       return [[id, { ...row, mappings: row.mappings.filter(mapping => tacticIds.has(mapping.tactic_id)) }] as const];
     }));
+    const citationErrors = new Map<string, string>();
     const rows = await completeAll({
       ids: slice.ids,
       what: "mapping row",
       describe: id => shared.gapById.get(id)?.name ?? id,
       problems: shared.rejections,
       remedy: REMEDY,
-      ask: (missing, attempt) => llmProposals(shared, { gapIds: missing, tactics: slice.tactics, previous: previousBatch, objections, retry: attempt > 1 }),
+      ask: (missing, attempt) => llmProposals(shared, { gapIds: missing, tactics: slice.tactics, previous: previousBatch, objections, retry: attempt > 1 }, citationErrors),
+    }).catch((error: unknown) => {
+      if (error instanceof IncompleteAnswerError && citationErrors.size) {
+        throw new IncompleteMappingCitation(`${error.message} Unresolved citations: ${[...citationErrors.values()].join(" ")}`, error.what);
+      }
+      throw error;
     });
     for (const [id, row] of rows) rowsByGap.get(id)!.push(row);
   }
@@ -1193,6 +1207,8 @@ async function freezeFacts(input: z.infer<typeof inputSchema>) {
 
 /** An experiment may retain an invalid reference for scoring without adopting its coverage. */
 export class InvalidMappingCitation extends Error {}
+/** A mapping row with rejected citations was never repaired before retries ran out. */
+export class IncompleteMappingCitation extends IncompleteAnswerError {}
 
 /** Build isolated coverage using the real dimension and citation contracts, without human adoption. */
 export function developmentMappingCoverages(state: IegpState, rows: MappingTableRow[], runId: string): IegpState["coverages"] {
