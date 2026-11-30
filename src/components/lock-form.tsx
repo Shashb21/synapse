@@ -218,7 +218,7 @@ export function LockForm({
             ) : null}
             {pending && progress ? <p role="status" className="text-callout text-muted-foreground">{progress}</p> : null}
             {error ? (
-              <p role="alert" className="text-callout text-destructive">
+              <p role="alert" className="text-sm text-destructive">
                 {error}
               </p>
             ) : null}

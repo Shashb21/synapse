@@ -75,7 +75,7 @@ async function postJson(request: APIRequestContext, url: string, body: Record<st
  * gaps or tactics (load_demo, scope "setup"). A plain "reset" is truly blank.
  */
 export async function resetWorkspace(request: APIRequestContext) {
-  await postJson(request, "/api/iegp", { action: "load_demo", scope: "setup" });
+  await iegpAction(request, { action: "load_demo", scope: "setup" });
 }
 
 export async function runStage<O = unknown>(
@@ -144,7 +144,19 @@ export async function coverageOpeningTokens(request: APIRequestContext, tacticId
   return { expected_version: coverage.review_version, expected_relationship: coverage.relationship_version };
 }
 
+/** Resolves the authenticated selection before opening a replacement fixture action. */
+export async function selectedWorkspaceId(request: APIRequestContext): Promise<string> {
+  const response = await request.get("/api/workspaces");
+  if (!response.ok()) throw new Error(`Opening workspace selection failed: ${response.status()} ${await response.text()}`);
+  const { current_id } = await response.json() as { current_id?: unknown };
+  if (typeof current_id !== "string" || !current_id) throw new Error("A selected workspace is required for replacement fixtures.");
+  return current_id;
+}
+
 export async function iegpAction(request: APIRequestContext, body: Record<string, unknown>) {
+  if (["reset", "load_demo"].includes(String(body.action)) && body.expected_workspace_id === undefined) {
+    body = { ...body, expected_workspace_id: await selectedWorkspaceId(request) };
+  }
   // Fixtures open the same record as a person; explicitly supplied stale tokens stay intact.
   if (["assign_tactic", "unassign_tactic", "accept_mapping", "reject_mapping"].includes(String(body.action)) && body.expected_relationship === undefined) {
     const response = await request.get(`/api/gaps/${encodeURIComponent(String(body.gap_id))}`);
@@ -401,6 +413,24 @@ export async function seedMapped(request: APIRequestContext, demo_ids = DEMO_SOU
   return { ...seeded, gaps, tactics, mapping };
 }
 
+/** Confirms the mapped fixture's assessments and parks gaps that still need adjudication. */
+export async function preparePrioritizationInventory(request: APIRequestContext) {
+  for (const { gap_id, issue } of await planGapBlockers(request)) {
+    if (issue === "unconfirmed") {
+      await iegpAction(request, { action: "validate_gap", gap_id, note: "Confirmed for the prioritization fixture" });
+    } else if (issue === "partial" || issue === "candidate") {
+      await iegpAction(request, { action: "park_gap", gap_id, reason: "Set aside for the prioritization fixture" });
+    }
+  }
+  expect((await consolidate(request)).ready_for_prioritization).toBe(true);
+}
+
+/** Seeds evidence and completes the inventory review needed by downstream specs. */
+export async function seedPrioritizable(request: APIRequestContext) {
+  await seedMapped(request);
+  await preparePrioritizationInventory(request);
+}
+
 export type ConsolidationOutput = {
   open: { gap_id: string; name: string; tactic_ids: string[] }[];
   addressed: { gap_id: string; name: string }[];
@@ -419,6 +449,20 @@ export async function firstOpenGap(request: APIRequestContext) {
   return lists.open[0]!;
 }
 
+/** Links a study to a live gap so S10 can propose dates for it. */
+export async function seedTimelineStudy(request: APIRequestContext, gap_id: string) {
+  await iegpAction(request, {
+    action: "record_missed_tactic",
+    gap_id,
+    name: "Planned real-world outcomes study",
+    type: "rwe_study",
+    status: "planned",
+    evidence_question: "What outcomes are observed in routine care for this population?",
+    rationale: "Include planned evidence work in the timeline fixture",
+  });
+  await iegpAction(request, { action: "validate_gap", gap_id, note: "Confirmed the Open assessment after linking the study" });
+}
+
 export async function firstPartialGap(request: APIRequestContext) {
   const lists = await consolidate(request);
   return lists.unresolved_partials[0] ?? null;
@@ -428,10 +472,15 @@ export async function validateBandHigh(request: APIRequestContext, gap_id: strin
   return planAction(request, { action: "validate_band", gap_id, band: "high", rationale });
 }
 
-/**
- * The gap id issued just before `id` (GAP-007 → GAP-006). Ids are never
- * reissued after a reset (KAN-15), so specs derive them instead of assuming GAP-001.
- */
+async function planGapBlockers(request: APIRequestContext) {
+  const plan = await request.get("/api/plan");
+  expect(plan.ok()).toBeTruthy();
+  const { final_blockers } = (await plan.json()) as {
+    final_blockers: { issue: string; gap_id: string | null; message: string }[];
+  };
+  return final_blockers.filter((row) => row.gap_id && row.issue !== "foreign_reference");
+}
+
 /**
  * Resolves what a complete final waits on in the gap inventory (KAN-86), as a
  * person would: each gap the plan names is kept and confirmed, rewritten if
@@ -445,14 +494,11 @@ export async function resolveFinalPlanGaps(request: APIRequestContext) {
     return response.json() as Promise<GapRecord>;
   };
   for (let round = 0; round < 4; round += 1) {
-    const plan = await request.get("/api/plan");
-    expect(plan.ok()).toBeTruthy();
-    const { final_blockers } = (await plan.json()) as {
-      final_blockers: { issue: string; gap_id: string | null; message: string }[];
-    };
-    const gaps = final_blockers.filter((row) => row.gap_id && row.issue !== "foreign_reference");
+    const gaps = await planGapBlockers(request);
     if (gaps.length === 0) return;
-    for (const { gap_id, issue } of gaps) {
+    const inventory = gaps.filter(row => row.issue !== "no_band");
+    // Review the whole inventory before saving any band. Rewrites can produce new gaps.
+    for (const { gap_id, issue } of inventory.length ? inventory : gaps) {
       if (issue === "partial") {
         const record = await readGap(gap_id!);
         // Only completed, ongoing or planned work closes the addressed slice (a proposed scope does not).
@@ -543,6 +589,10 @@ export async function resolveFinalPlanGaps(request: APIRequestContext) {
   throw new Error("Gaps still block the final plan after four rounds.");
 }
 
+/**
+ * The gap id issued just before `id` (GAP-007 → GAP-006). Ids are never
+ * reissued after a reset (KAN-15), so specs derive them instead of assuming GAP-001.
+ */
 export function previousGapId(id: string): string {
   const match = /^GAP-(\d+)$/.exec(id);
   if (!match) throw new Error(`Not a numbered gap id: ${id}`);

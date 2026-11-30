@@ -5,7 +5,7 @@ import "@/modules";
 import { AdminMain, AdminWorkspaceBar, PageIntro } from "@/components/admin/admin-page";
 import { Badge } from "@/components/ui/badge";
 import { STAGES, type StageId } from "@/modules/kernel/contracts";
-import { getRun } from "@/modules/kernel/observability";
+import { getRun, recoverInterruptedRuns } from "@/modules/kernel/observability";
 import { listLlmCalls } from "@/modules/kernel/llm-calls";
 import { LlmCallList, LlmTotalsLine } from "@/components/admin/llm-calls";
 import type { AgenticRound } from "@/modules/kernel/agentic";
@@ -40,7 +40,10 @@ export default async function RunDetailPage({
   // sandbox); without one, the console's workspace. Owner only (KAN-62).
   const named = typeof query.workspace === "string" ? query.workspace : null;
   const found = await withAdminWorkspace(
-    async (workspace) => ({ workspace, run: await getRun(id) }),
+    async (workspace) => {
+      await recoverInterruptedRuns(id);
+      return { workspace, run: await getRun(id) };
+    },
     named,
   ).catch((error: unknown) => {
     if (error instanceof UnknownWorkspaceError) return null;
@@ -58,7 +61,7 @@ export default async function RunDetailPage({
         kicker={`${run.stage} · ${STAGES[run.stage as StageId]?.title ?? ""}`}
         title={run.module_id}
       >
-        {run.summary ?? run.error ?? "No summary recorded."}
+        {run.status === "error" ? "This run could not finish. Review the workspace before running this task again." : run.summary ?? "No summary recorded."}
       </PageIntro>
 
       <AdminWorkspaceBar workspace={workspace} path="/admin/runs" />
@@ -94,7 +97,7 @@ export default async function RunDetailPage({
               </dd>
             </div>
           </dl>
-          {run.error ? <p className="mt-2 text-callout text-destructive">{run.error}</p> : null}
+          {run.error ? <p role="alert" className="mt-2 text-sm text-destructive">{"This run could not finish. Review the workspace and AI settings before running this task again."}</p> : null}
         </article>
 
         <article className="border border-border bg-card p-3 rounded-lg md:col-span-2" data-testid="run-llm-totals">

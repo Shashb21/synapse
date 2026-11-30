@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { expect, test, type Page } from "@playwright/test";
 import { freshWorkspace } from "../support/session";
-import { firstOpenGap, iegpAction, runStage, seedMapped, validateBandHigh } from "../support/synapse";
+import { firstOpenGap, iegpAction, runStage, seedPrioritizable, validateBandHigh } from "../support/synapse";
 import { openIdeationCard } from "../support/ideation";
 
 test.describe.configure({ mode: "serial" });
@@ -13,7 +13,7 @@ test.describe("tactic side panel", () => {
   freshWorkspace({
     name: "KAN-50",
     seed: async (request) => {
-      await seedMapped(request);
+      await seedPrioritizable(request);
       await runStage(request, "S8");
       const gap = await firstOpenGap(request);
       gapId = gap.gap_id;
@@ -38,7 +38,9 @@ test.describe("tactic side panel", () => {
     await page.goto("/?place=tactics");
     const card = await openIdeationCard(page, gapId);
     const panel = page.getByTestId("tactic-panel");
-    const row = card.getByRole("list").first().getByRole("button").first();
+    // KAN-122 adds an evidence brief with its own lists. Scope this interaction
+    // to the semantic linked-tactics region rather than its incidental order.
+    const row = card.getByRole("region", { name: /^Linked tactics for / }).getByRole("button").first();
     await expect(async () => {
       await row.click({ timeout: 5_000 });
       await expect(panel).toBeVisible({ timeout: 1_000 });
@@ -165,7 +167,7 @@ test.describe("tactic side panel", () => {
     await page.route("**/api/iegp", async route => {
       if (route.request().method() === "POST" && route.request().postDataJSON().action === "modify_tactic") {
         bodies.push(route.request().postDataJSON());
-        if (bodies.length === 1) return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "Save failed; retry the same draft" }) });
+        if (bodies.length === 1) return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ safe_error: true, request_outcome: "rejected", error: "Save failed; retry the same draft" }) });
       }
       await route.continue();
     });
@@ -307,7 +309,8 @@ test.describe("tactic side panel", () => {
       await expect(page).toHaveURL(new RegExp(href!));
       expect(prompts).toEqual(["confirm", "confirm"]);
       finishSave();
-      await expect(form.getByRole("alert")).toContainText("Navigation guard save failure");
+      await expect(form.getByRole("alert")).toContainText("Check the current state before trying again");
+      await expect(form.getByRole("alert")).not.toContainText("Navigation guard save failure");
       await expect(reason).toHaveValue("Keep this full-record budget and reason");
     } finally { finishSave(); await page.unroute("**/api/iegp"); }
     page.removeAllListeners("dialog");

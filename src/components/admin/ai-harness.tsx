@@ -32,7 +32,7 @@ type Result = {
 
 const FIELD = "h-8 w-full rounded-lg border border-input bg-card px-2.5 text-callout text-foreground";
 const AREA = "w-full rounded-lg border border-input bg-card px-2.5 py-2 text-callout text-foreground";
-const LABEL = "grid gap-1 text-caption font-semibold text-muted-foreground";
+const LABEL = "grid gap-1 text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground";
 
 /** What each use case runs on. */
 const SAMPLE_NOTE: Record<AiSectionId, string> = {
@@ -142,14 +142,14 @@ function HarnessCard({
             Customers: AI {entry.customersOn ? "on" : "off"}
           </span>
         ) : (
-          <span className="rounded-sm bg-unknown/15 px-1.5 py-0.5 text-caption font-semibold text-unknown-foreground">
+          <span className="rounded-sm bg-amber-500/15 px-1.5 py-0.5 text-caption font-semibold text-amber-800 dark:text-amber-300">
             No AI module developed yet
           </span>
         )}
       </header>
 
       {!entry.built ? (
-        <p className="rounded-md border border-dashed border-unknown/40 bg-unknown/5 px-3 py-2 text-callout text-foreground" role="note">
+        <p className="rounded-md border border-dashed border-amber-500/40 bg-amber-500/5 px-3 py-2 text-callout text-foreground" role="note">
           There is no AI module for this use case, so there is nothing to run. Today the gap status is computed by rules
           from the mappings (completed, ongoing and planned tactics count; proposed ones do not) and a person confirms it
           on Evidence Inventory.
@@ -255,7 +255,7 @@ function HarnessCard({
           </div>
 
           {error ? (
-            <p role="alert" className="text-callout text-destructive">
+            <p role="alert" className="text-sm text-destructive">
               {error.message}{" "}
               {error.code === "no_model" ? (
                 <Link href="/admin/control" className="text-foreground">

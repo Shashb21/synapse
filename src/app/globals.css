@@ -103,6 +103,10 @@
   --chart-3: #12808a;
   --chart-4: #c77700;
   --chart-5: #d70015;
+  /* Timeline priority is intensity, not a second status signal. */
+  --timeline-priority-high: #0a66d6;
+  --timeline-priority-medium: #5c98dd;
+  --timeline-priority-low: #a8c9ef;
   /* Gap status: addressed / partial. Open is neutral. */
   --known: #1f9d55;
   --unknown: #c77700;
@@ -145,6 +149,9 @@
   --chart-3: #40c8d4;
   --chart-4: #ffb340;
   --chart-5: #ff453a;
+  --timeline-priority-high: #4c9aff;
+  --timeline-priority-medium: #78b4ff;
+  --timeline-priority-low: #b4d5ff;
   --known: #30d158;
   --unknown: #ffb340;
   --known-foreground: #30d158;
@@ -189,4 +196,22 @@
   a {
     @apply text-foreground underline-offset-4;
   }
+}
+
+/* Control Panel fields need a visible boundary in either theme (WCAG 1.4.11). */
+.control-panel {
+  --input: #6b7280;
+}
+.dark .control-panel {
+  --input: #9ca3af;
+}
+.control-panel :is(section, article, label) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.control-panel :is(input, select) {
+  min-height: 44px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 16px;
 }

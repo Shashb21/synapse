@@ -1,3 +1,5 @@
+import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
+import { ideationRecommendationSchema } from "@/modules/stages/s9-ideation/recommendation-contract";
 import { expansionScopeSchema } from "@/lib/iegp/tactic-expansions";
 import { NextResponse } from "next/server";
 import { z } from "zod";
@@ -11,9 +13,11 @@ import {
   setPlacement,
   validatePlacement,
 } from "@/modules/stages/s8-prioritization/module";
-import { loadAxes, saveScopeAxes } from "@/modules/stages/s8-prioritization/axes";
+import { DEFAULT_AXES, loadAxes, saveScopeAxes } from "@/modules/stages/s8-prioritization/axes";
 import { setGapMetadata, setGapSettings } from "@/lib/iegp/store";
 import {
+  acceptedIdeationContexts,
+  listIdeationGapOutcomes,
   addIdeationProposal,
   decideIdeationProposal,
   editIdeationProposal,
@@ -52,7 +56,7 @@ export async function GET() {
   } catch (error) {
     return apiErrorResponse(error);
   }
-  const [placements, axes, proposals, timeline, plan, history, state, tactic_suggestions] = await Promise.all([
+  const [placements, axes, proposals, timeline, plan, history, state, tactic_suggestions, ideation_gap_outcomes] = await Promise.all([
     listPlacements(),
     loadAxes(),
     listIdeationProposals(),
@@ -61,6 +65,7 @@ export async function GET() {
     planHistory(5),
     loadState(),
     listTacticSuggestions(),
+    listIdeationGapOutcomes(),
   ]);
   // The gap-grouped view the /timeline page draws (KAN-25).
   const timeline_view = gapTimelineView({ model: timeline, state, placements });
@@ -68,7 +73,7 @@ export async function GET() {
   const timeline_issues = planIssues(timeline);
   const final_blockers = await finalPlanBlockers();
   const priority_context_versions = Object.fromEntries(state.gaps.map(gap => [gap.id, gap.priority_context_version ?? null]));
-  return NextResponse.json({ placements, priority_context_versions, axes, proposals, timeline, timeline_view, timeline_issues, final_blockers, plan, history, tactic_suggestions });
+  return NextResponse.json({ placements, priority_context_versions, axes, proposals, accepted_ideation_context: acceptedIdeationContexts(proposals), ideation_gap_outcomes, timeline, timeline_view, timeline_issues, final_blockers, plan, history, tactic_suggestions });
 }
 
 const bandSchema = z.enum(["high", "medium", "low", "defer"]);
@@ -102,7 +107,9 @@ const PROPOSAL_TEXT_FIELDS = [
 /** The idea fields present on the request; absent ones are left as they are. */
 function proposalFieldsOf(body: Record<string, unknown>): ProposalFields {
   const fields: ProposalFields = {};
-  if (body.proposal_kind !== undefined) fields.proposal_kind = field(z.enum(["new", "expansion"]), body.proposal_kind, "proposal_kind");
+  if (body.recommendation !== undefined) fields.recommendation = field(ideationRecommendationSchema, body.recommendation, "recommendation");
+  if (body.conditions !== undefined) fields.conditions = field(z.array(z.string().trim().min(1)), body.conditions, "conditions");
+  if (body.proposal_kind !== undefined) fields.proposal_kind = field(z.enum(["new", "expansion", "reuse"]), body.proposal_kind, "proposal_kind");
   if (body.target_tactic_id !== undefined) fields.target_tactic_id = field(z.string().trim().min(1).nullable(), body.target_tactic_id, "target_tactic_id");
   if (body.expansion_scope !== undefined) fields.expansion_scope = field(expansionScopeSchema, body.expansion_scope, "expansion_scope");
   if (body.comparative_rationale !== undefined) fields.comparative_rationale = field(z.string(), body.comparative_rationale, "comparative_rationale");
@@ -141,7 +148,7 @@ export async function POST(request: Request) {
         assertCan(identity.role, "validate");
         const id = field(z.string().trim().min(1), body.suggestion_id, "suggestion_id");
         const row = (await listTacticSuggestions()).find(r => r.id === id);
-        if (!row) throw new Error("Tactic suggestion not found in this workspace.");
+        if (!row) throw new TrustedApplicationError("Tactic suggestion not found in this workspace.", "not_found", 404);
         const option = field(z.enum(["expansion", "separate"]), body.option, "option");
         const expansion = {...row.expansion};
         const separate = {...row.separate};
@@ -173,6 +180,10 @@ export async function POST(request: Request) {
       case "validate_band": {
         assertCan(identity.role, "prioritize");
         const placement = await validatePlacement({
+          x_axis: typeof body.x_axis === "string" ? body.x_axis : undefined,
+          y_axis: typeof body.y_axis === "string" ? body.y_axis : undefined,
+          displayed_axes: body.displayed_axes,
+          setting: typeof body.setting === "string" ? body.setting : undefined,
           accept_suggestion: body.action === "accept_priority_suggestion",
           reason: typeof body.reason === "string" ? body.reason : "",
           expected_version: body.expected_version === null ? null : field(z.string().trim().min(1), body.expected_version, "expected_version"),
@@ -204,26 +215,25 @@ export async function POST(request: Request) {
         const xAxis = String(body.x_axis ?? "").trim() || undefined;
         const yAxis = String(body.y_axis ?? "").trim() || undefined;
         // Errors name a score by its axis ("Payer / HTA relevance score …"), not the request field.
-        const catalog = await loadAxes();
         const scoreLabel = (axisId: string | undefined, fallback: string) => {
-          const axis = catalog.axes.find((candidate) => candidate.id === axisId);
+          const axis = DEFAULT_AXES.axes.find((candidate) => candidate.id === axisId);
           return axis ? `${axis.label} score` : fallback;
         };
         const axis_scores: Record<string, number> = {};
         if (body.axis_scores && typeof body.axis_scores === "object") {
           for (const [id, value] of Object.entries(body.axis_scores as Record<string, unknown>)) {
-            const score = optionalScore(value, scoreLabel(id, `${fieldLabel(id)} score`));
+            const score = optionalScore(value, scoreLabel(id, "Selected axis score"));
             if (score !== undefined) axis_scores[id] = score;
           }
         }
         const xScore = optionalScore(body.x_score, scoreLabel(xAxis, fieldLabel("x_score")));
         const yScore = optionalScore(body.y_score, scoreLabel(yAxis, fieldLabel("y_score")));
         if (xScore !== undefined) {
-          if (!xAxis) throw new Error("Pick the horizontal axis before scoring it.");
+          if (!xAxis) throw new TrustedApplicationError("Pick the horizontal axis before scoring it.");
           axis_scores[xAxis] = xScore;
         }
         if (yScore !== undefined) {
-          if (!yAxis) throw new Error("Pick the vertical axis before scoring it.");
+          if (!yAxis) throw new TrustedApplicationError("Pick the vertical axis before scoring it.");
           axis_scores[yAxis] = yScore;
         }
         const placement = await setPlacement({
@@ -232,6 +242,8 @@ export async function POST(request: Request) {
           expected_context_version: body.expected_context_version == null ? null : field(z.string().trim().min(1), body.expected_context_version, "expected_context_version"),
           gap_id: String(body.gap_id ?? ""),
           axis_scores,
+          displayed_axes: body.displayed_axes,
+          setting: typeof body.setting === "string" ? body.setting : undefined,
           x_axis: xAxis,
           y_axis: yAxis,
           band: body.band ? field(bandSchema, body.band, "band") : undefined,
@@ -290,6 +302,7 @@ export async function POST(request: Request) {
           id: String(body.id ?? ""),
           expected_version: typeof body.expected_version === "string" ? body.expected_version : "",
           decision: field(decisionSchema, body.decision, "decision"),
+          reviewed_context_basis: body.reviewed_context_basis === undefined ? undefined : field(z.string().regex(/^[a-f0-9]{64}$/), body.reviewed_context_basis, "reviewed_context_basis"),
           judgement_origin: body.judgement_origin === undefined ? undefined : field(z.enum(["model", "manual"]), body.judgement_origin, "judgement_origin"),
           rationale,
           actor: identity.actor,
@@ -325,12 +338,7 @@ export async function POST(request: Request) {
         const fields = proposalFieldsOf(body);
         const proposal = await addIdeationProposal({
           gap_id: String(body.gap_id ?? ""),
-          fields: {
-            ...fields,
-            name: fields.name ?? "",
-            type: fields.type ?? "",
-            evidence_question: fields.evidence_question ?? "",
-          },
+          fields,
           rationale,
           actor: identity.actor,
         });
@@ -446,23 +454,17 @@ export async function POST(request: Request) {
           const plan = await savePlan({ status, note: rationale, actor: identity.actor, workspace_id: identity.workspace?.id });
           return NextResponse.json({ ok: true, plan });
         } catch (error) {
-          // With AI off nothing rebuilds or estimates: the remedy is by hand.
-          const message = error instanceof Error ? error.message : "";
-          if (/Rebuild the timeline before saving/.test(message) && !(await aiEnabled().catch(() => true))) {
-            throw new Error(
-              message.replace(
-                /Rebuild the timeline before saving it as final\.?/,
-                "Date them by hand or remove them before saving it as final.",
-              ),
-            );
+          // The typed code identifies a known blocker without inspecting stored text.
+          if (error instanceof TrustedApplicationError && error.code === "timeline_unscheduled" && !(await aiEnabled().catch(() => true))) {
+            throw new TrustedApplicationError("Some activities have no schedule yet. Date them by hand or remove them before saving it as final. You can still save a draft.", "timeline_unscheduled");
           }
           throw error;
         }
       }
       default:
-        return NextResponse.json({ error: `Unknown action ${action}` }, { status: 400 });
+        return NextResponse.json({ safe_error: true, error: "This action is not available. Reload the page and choose an available action." }, { status: 400 });
     }
   } catch (error) {
-    return apiErrorResponse(error, "Plan action failed");
+    return apiErrorResponse(error, "We couldn’t complete this plan change. Check the current plan before trying again. If this continues, contact your Synapse administrator.");
   }
 }

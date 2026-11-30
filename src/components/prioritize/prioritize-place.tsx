@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { LockForm } from "@/components/lock-form";
+import { PrioritizationBlockers } from "@/components/inventory-readiness";
 import { GapPlanCard } from "@/components/plan-cards";
 import { AxisChooser, PrioritizeMatrix, type PrioritizeGap } from "@/components/prioritize/prioritize-matrix";
 import type { Band } from "@/components/matrix/bands";
@@ -7,6 +8,7 @@ import { cn } from "@/lib/utils";
 import {
   displayedGapStatus,
   gapInSetting,
+  gapPrioritizationReadiness,
   isLiveGap,
   mappedTactics,
   settingOptions,
@@ -18,6 +20,7 @@ import { can } from "@/modules/auth/roles";
 import { sessionContext } from "@/modules/auth/session";
 import { ALL_SETTINGS_SCOPE, loadAxes, loadScopeAxes } from "@/modules/stages/s8-prioritization/axes";
 import { listPlacements } from "@/modules/stages/s8-prioritization/module";
+import { hasCompletedDemoReplay } from "@/modules/kernel/observability";
 
 function scopeHref(scope: string) {
   return `/?place=plan&setting=${encodeURIComponent(scope)}`;
@@ -48,7 +51,9 @@ export async function PrioritizePlace({
     actor_name: session.actor.name,
     actor_function: session.actor.function,
   };
-  const mayPrioritize = can(session.role, "prioritize");
+  const { blockers } = gapPrioritizationReadiness(state);
+  const ready = blockers.length === 0;
+  const mayPrioritize = ready && can(session.role, "prioritize");
   const placementByGap = new Map(placements.map((row) => [row.gap_id, row]));
 
   const openGaps = state.gaps.filter(
@@ -130,6 +135,8 @@ export async function PrioritizePlace({
       at: placement?.at ?? null,
     };
   });
+  const suggestionRuns = [...new Set(cards.flatMap(card => card.run_id && card.suggested_band && card.suggested_rationale ? [card.run_id] : []))];
+  const replayedSuggestions = await hasCompletedDemoReplay("S8", suggestionRuns);
 
   return (
     <>
@@ -139,7 +146,7 @@ export async function PrioritizePlace({
         data-testid="prioritize-toolbar"
       >
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-caption font-semibold text-muted-foreground">Setting</span>
+          <span className="text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">Setting</span>
           <nav className="flex flex-wrap items-center gap-1" aria-label="Setting">
             {[ALL_SETTINGS_SCOPE, ...tags].map((tag) => {
               const active = tag === scope;
@@ -150,7 +157,7 @@ export async function PrioritizePlace({
                   href={scopeHref(tag)}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-caption font-medium no-underline",
+                    "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11.5px] font-medium no-underline",
                     active
                       ? "border-primary bg-primary text-primary-foreground"
                       : "border-border bg-background text-muted-foreground hover:text-foreground",
@@ -180,24 +187,28 @@ export async function PrioritizePlace({
               {allCounts.validated} of {allCounts.open} Open gaps with priority validated across all settings
             </p>
             <p className="text-callout text-muted-foreground">Priority applies across all settings</p>
+            {replayedSuggestions ? (
+              <p role="status" className="text-callout text-muted-foreground">Recorded Velmara demo suggestions</p>
+            ) : null}
             {scope !== ALL_SETTINGS_SCOPE ? (
               <p className="text-callout text-muted-foreground">
                 In {scopeLabel}: {validatedIn(scopeGaps)} of {scopeGaps.length} priorities validated.
                 {" "}{allCounts.open - allCounts.validated} remaining across the whole plan.
               </p>
             ) : null}
-            <p className="text-callout text-muted-foreground">
+            {ready || allCounts.open === 0 || state.asset.tactics_unlocked ? <p className="text-callout text-muted-foreground">
               {state.asset.tactics_unlocked
-                ? "Tactics is unlocked. You can keep adjusting priorities here."
+                ? ready ? "Tactics is unlocked. You can keep adjusting priorities here." : "Tactics is unlocked."
                 : allCounts.open === 0
                   ? "There are no Open gaps to prioritize. Review evidence assessments on Evidence Inventory before continuing."
                 : allCounts.validated === allCounts.open && allCounts.open > 0
                   ? "Every Open gap has a validated priority. Continue below to unlock Tactics."
                   : "Set and validate priority for every Open gap across the whole plan to unlock Tactics. Unknown context does not block validation."}
-            </p>
+            </p> : null}
           </div>
           {unlockTactics}
         </div>
+        <PrioritizationBlockers blockers={blockers} />
       </section>
       {scopeGaps.length === 0 ? (
         <p className="text-callout text-muted-foreground">

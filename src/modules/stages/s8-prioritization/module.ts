@@ -1,9 +1,11 @@
+import { commitStageMutation } from "@/modules/kernel/stage-publication";
+import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
 import { createHash } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { ensureCurrentSchemaTables } from "@/lib/iegp/db";
-import { boolean, jsonb, pgTable, text } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import { db, ensurePlatformSchema } from "@/modules/kernel/db";
+import { priorityPlacements as placementsTable } from "@/modules/kernel/schema";
 import { nowIso } from "@/modules/kernel/ids";
 import { registerModule } from "@/modules/kernel/registry";
 import { PROPOSER_CRITIC_EXCHANGES, runAgenticCycle } from "@/modules/kernel/agentic";
@@ -11,13 +13,14 @@ import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
 import { NoRouteError } from "@/modules/llm/provider";
 import { recordEdit } from "@/modules/kernel/edit-records";
 import type { Actor, ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
-import { displayedGapStatus, isLiveGap } from "@/lib/iegp/engine";
+import { displayedGapStatus, gapPrioritizationReadiness, isLiveGap } from "@/lib/iegp/engine";
 import { enteredAssetDetails } from "@/lib/iegp/asset";
 import { prioritizationContextFromState } from "@/lib/iegp/planning-context";
 import { gaps } from "@/lib/iegp/schema";
 import { lockObjectiveContext, loadState } from "@/lib/iegp/store";
 import type { EvidenceGap, IegpState } from "@/lib/iegp/types";
 import {
+  DEFAULT_AXES,
   loadAxes,
   quadrantBand,
   quadrantScore,
@@ -28,33 +31,8 @@ import {
 } from "./axes";
 import { plural } from "@/lib/plural";
 import { inspectJudgementReferences, inspectSuppliedJudgementReferences, judgementReferenceSchema, suppliedJudgementRecords, type JudgementReference } from "@/lib/iegp/judgement-references";
+import { priorityReviewHash } from "./review-basis";
 import { captureBandDecision } from "@/lib/iegp/learning-capture";
-
-/**
- * The kernel's `priority_placements` table plus the human markers S8 owns:
- * `human_axes` lists the axis ids a person set (by drag or by typing a score)
- * and `human_band` says the working band is a person's. A re-run never
- * overwrites either; the model only refreshes its own suggestion.
- */
-const placementsTable = pgTable("priority_placements", {
-  gap_id: text("gap_id").primaryKey(),
-  run_id: text("run_id"),
-  axis_scores: jsonb("axis_scores").notNull(),
-  suggested_band: text("suggested_band").notNull(),
-  suggested_rationale: text("suggested_rationale").notNull(),
-  suggested_references: jsonb("suggested_references").$type<JudgementReference[]>().notNull().default([]),
-  band: text("band"),
-  validated: boolean("validated").notNull().default(false),
-  needs_review: boolean("needs_review").notNull().default(false),
-  review_reason: text("review_reason"),
-  review_event_id: text("review_event_id"),
-  rationale: text("rationale"),
-  actor_name: text("actor_name"),
-  actor_function: text("actor_function"),
-  at: text("at").notNull(),
-  human_axes: jsonb("human_axes").$type<string[]>().notNull().default([]),
-  human_band: boolean("human_band").notNull().default(false),
-});
 
 /**
  * The placement columns (human_axes, human_band) are part of every workspace
@@ -277,13 +255,18 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
   outputSchema,
   freeze: freezeFacts,
   async run(input, ctx) {
-    requireLlm(ctx, "Prioritization");
     const { state, axesConfig } = (ctx.replay?.facts as Awaited<ReturnType<typeof freezeFacts>> | undefined) ?? await freezeFacts(input);
+    const ownerEvaluation = input.dry_run && ctx.purpose === "owner_evaluation";
+    if (!ctx.replay?.evaluation && !ownerEvaluation) {
+      requirePrioritizationReadiness(state);
+      for (const gapId of input.gap_ids ?? []) requireOpenGap(state, gapId);
+    }
+    requireLlm(ctx, "Prioritization");
     const axisById = (id: string | undefined) => axesConfig.axes.find((axis) => axis.id === id);
     const xAxis = axisById(input.x_axis) ?? axisById(axesConfig.x_axis) ?? axesConfig.axes[0]!;
     const yAxis =
       axisById(input.y_axis) ?? axisById(axesConfig.y_axis) ?? axesConfig.axes.find((axis) => axis !== xAxis)!;
-    if (xAxis.id === yAxis.id) throw new Error("Pick two different axes for the matrix.");
+    if (xAxis.id === yAxis.id) throw new TrustedApplicationError("Pick two different axes for the matrix.");
     const pairOnly = Boolean(input.x_axis && input.y_axis);
     // A pair a person picked (in this run or saved), or only the catalog's
     // fallback? With no chosen pair the model still scores every axis, but its
@@ -457,20 +440,23 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
             note: critique?.note ?? "not reviewed",
           };
         }),
-    }, { kinds: ["s8_band"], text: openGaps.map((gap) => `${gap.name} ${gap.statement}`).join(" ") });
+    }, { kinds: ["s8_band"], subject_ids: openGaps.map(item => item.id), text: openGaps.map((gap) => `${gap.name} ${gap.statement}`).join(" ") });
 
     if (!ctx.replay?.evaluation && !input.dry_run) {
       await ensurePlacementSchema();
-      await db().transaction(async (tx) => {
+      await commitStageMutation(ctx, async (markWritten) => {
+        const tx = db();
+        // Protect inventory membership and status throughout the short placement write.
+        await tx.execute(sql`LOCK TABLE gaps IN EXCLUSIVE MODE`);
         await lockObjectiveContext();
+        const latest = await loadState();
+        requirePrioritizationReadiness(latest);
         for (const placement of [...outcome.accepted].sort((a, b) => a.gap_id.localeCompare(b.gap_id))) {
-          await tx.execute(sql`SELECT id FROM gaps WHERE id = ${placement.gap_id} FOR UPDATE`);
-          const latest = await loadState();
-          const gap = await requireOpenGap(placement.gap_id);
+          const gap = requireOpenGap(latest, placement.gap_id);
           const original = gapById.get(placement.gap_id)!;
-          if (gap.statement !== original.statement || gap.objective_id !== original.objective_id || gap.priority_context_version !== original.priority_context_version) throw new Error("Priority context changed. Regenerate suggestions against the current context.");
+          if (gap.statement !== original.statement || gap.objective_id !== original.objective_id || gap.priority_context_version !== original.priority_context_version) throw new TrustedApplicationError("Priority context changed. Regenerate suggestions against the current context.");
           const references = inspectJudgementReferences(latest, [placement.gap_id], placement.references);
-          if (placement.references.length && !references.length) throw new Error("Supporting references changed. Regenerate the suggestion.");
+          if (placement.references.length && !references.length) throw new TrustedApplicationError("Supporting references changed. Regenerate the suggestion.");
           const current = await currentPlacement(placement.gap_id);
           const currentScores = (current?.axis_scores as Record<string, number> | undefined) ?? {};
           const locked = Boolean(current?.validated || current?.needs_review);
@@ -538,6 +524,7 @@ export const prioritizationModule: SynapseModule<PrioritizationInput, Prioritiza
             .insert(placementsTable)
             .values(values)
             .onConflictDoUpdate({ target: placementsTable.gap_id, set: values });
+          markWritten();
         }
       });
     }
@@ -689,8 +676,12 @@ export async function readPlacementSnapshot(gapId: string) {
 
 export async function listPlacements(): Promise<PlacementRecord[]> {
   await ensurePlacementSchema();
+  return readPlacements(await loadState());
+}
+
+/** Project placement rows against the same captured state as the model. */
+export async function readPlacements(state: IegpState): Promise<PlacementRecord[]> {
   const rows = await db().select().from(placementsTable);
-  const state = await loadState();
   return rows.map(row => toRecord(row, state));
 }
 
@@ -768,13 +759,22 @@ async function currentPlacement(gapId: string): Promise<PlacementRow | undefined
   return rows[0];
 }
 
-/** A hand-placed gap must be a live Open gap, the same set S8 places. */
-async function requireOpenGap(gapId: string) {
-  const state = await loadState();
+/** Checks the whole inventory even when a priority action targets one gap. */
+function requirePrioritizationReadiness(state: IegpState): void {
+  const [blocker] = gapPrioritizationReadiness(state).blockers;
+  if (!blocker) return;
+  const gap = blocker.gapId ? `Gap ${blocker.gapId} (${blocker.gapName}). ` : "";
+  throw new TrustedApplicationError(`Prioritization is paused. ${gap}${blocker.reason}`);
+}
+
+/** A priority target must be a live Open gap after the inventory is ready. */
+function requireOpenGap(state: IegpState, gapId: string) {
   const gap = state.gaps.find((row) => row.id === gapId);
-  if (!gap || !isLiveGap(gap)) throw new Error(`Unknown gap ${gapId}.`);
+  if (!gap || !isLiveGap(gap)) {
+    throw new TrustedApplicationError("A selected gap is missing from the live inventory. Review Evidence Inventory and select an Open gap.");
+  }
   if (displayedGapStatus(gap) !== "validated_open") {
-    throw new Error(`${gapId} is not an Open gap; only Open gaps are prioritized.`);
+    throw new TrustedApplicationError(`Selected gap ${gapId} (${gap.name}) is not Open. Select an Open gap to prioritize.`);
   }
   return gap;
 }
@@ -787,6 +787,10 @@ function placementVersion(row: PlacementRow): string {
 }
 
 type ManualDecision = {
+  displayed_axes?: unknown;
+  x_axis?: string;
+  y_axis?: string;
+  setting?: string;
   gap_id: string;
   actor: Actor;
   workspace_id?: string;
@@ -803,41 +807,41 @@ type ManualDecision = {
 
 function requireDecisionReason(reason: string | undefined): string {
   const value = (reason ?? "").trim();
-  if (value.length < 3) throw new Error("A meaningful reason is required for every priority decision.");
+  if (value.length < 3) throw new TrustedApplicationError("A meaningful reason is required for every priority decision.");
   return value;
 }
 
 /** The shared save owner for scores, overrides, drags and intentional reconfirmations. */
 async function saveManualDecision(args: ManualDecision, decide: (current: PlacementRow | undefined) => {
   band: Band; axis_scores: Record<string, number>; human_axes: string[]; validated: boolean;
-}, confirm: boolean): Promise<PlacementRecord> {
+}, confirm: boolean, scoredAxes?: StoredAxes): Promise<PlacementRecord> {
   const reason = requireDecisionReason(args.reason);
   await ensurePlacementSchema();
   const result = await db().transaction(async (tx) => {
+    await tx.execute(sql`LOCK TABLE gaps IN EXCLUSIVE MODE`);
     await lockObjectiveContext();
-    // Lock the gap even when it has no placement yet. S8 reruns use this same lock.
-    await tx.execute(sql`SELECT id FROM gaps WHERE id = ${args.gap_id} FOR UPDATE`);
-    const gap = await requireOpenGap(args.gap_id);
     const state = await loadState();
+    requirePrioritizationReadiness(state);
+    const gap = requireOpenGap(state, args.gap_id);
     const [current] = await tx.select().from(placementsTable).where(eq(placementsTable.gap_id, args.gap_id)).for("update");
     if (args.expected_version === undefined || args.expected_version !== (current ? placementVersion(current) : null)) {
-      throw new Error("Priority changed or its version is missing. Your values and reason have not been saved. Close this dialog, refresh the page and review the latest priority, then retry with your reason.");
+      throw new TrustedApplicationError("Priority changed or its version is missing. Your values and reason have not been saved. Close this dialog, refresh the page and review the latest priority, then retry with your reason.");
     }
     if (!current && (args.expected_context_version ?? null) !== (gap.priority_context_version ?? null)) {
-      throw new Error("Priority context changed. Your values and reason have not been saved. Close this dialog, refresh the page and review the current context before making the first priority decision.");
+      throw new TrustedApplicationError("Priority context changed. Your values and reason have not been saved. Close this dialog, refresh the page and review the current context before making the first priority decision.");
     }
     const decision = decide(current);
     let references: JudgementReference[] = [];
     if (args.accept_suggestion) {
-      if (!confirm || !current || current.human_band || current.needs_review || humanAxesOf(current).length || decision.band !== current.suggested_band || !current.suggested_rationale.trim()) throw new Error("This priority requires an explicit manual judgement with a reason.");
+      if (!confirm || !current || current.human_band || current.needs_review || humanAxesOf(current).length || decision.band !== current.suggested_band || !current.suggested_rationale.trim()) throw new TrustedApplicationError("This priority requires an explicit manual judgement with a reason.");
       references = inspectJudgementReferences(state, [args.gap_id], current.suggested_references).map(({ entity_type, entity_id, reason }) => ({ entity_type, entity_id, reason }));
-      if (!references.length) throw new Error("Supporting references not recorded for this suggestion. Regenerate it or make an explicit manual judgement with a reason.");
+      if (!references.length) throw new TrustedApplicationError("Supporting references not recorded for this suggestion. Regenerate it or make an explicit manual judgement with a reason.");
     }
     const rationale = args.accept_suggestion ? current!.suggested_rationale : args.rationale === undefined ? current?.rationale ?? null : args.rationale.trim() || null;
     // Saving the same scores/band/rationale is not a decision. Explicit confirmation always is.
     const sameScores = current && JSON.stringify(Object.entries(current.axis_scores as Record<string, number>).sort()) === JSON.stringify(Object.entries(decision.axis_scores).sort());
     if (!confirm && current && sameScores && current.band === decision.band && current.rationale === rationale && current.validated === decision.validated) {
-      return { row: current, current, eventId: null, state };
+      return { row: current, current, eventId: null, state, gap, reviewHash: null };
     }
     const row: PlacementRow = {
       gap_id: args.gap_id, run_id: current?.run_id ?? null,
@@ -865,10 +869,17 @@ async function saveManualDecision(args: ManualDecision, decide: (current: Placem
       field: "placement", action: confirm ? "validate" : current ? "edit" : "add",
       before: current ? snapshot(current) : null, after: JSON.stringify({ ...JSON.parse(snapshot(row)), decision_origin: args.accept_suggestion ? "supported_ai" : "manual" }), rationale: reason, actor: args.actor, references, reference_gap_ids: [args.gap_id],
     }, tx);
-    return { row, current, eventId: edit.id, state };
+    const reviewHash = confirm && current?.run_id && args.x_axis && args.y_axis
+      ? priorityReviewHash(state, scoredAxes ?? await loadAxes(), gap.id, args) : null;
+    return { row, current, eventId: edit.id, state, gap, reviewHash };
   });
-  if (confirm && result.eventId) {
-    await captureValidatedBand(result.current, result.row.band as Band, reason, args.actor, result.eventId, args.workspace_id);
+  const { current, eventId, gap, reviewHash } = result;
+  if (confirm && eventId && current?.run_id && current.suggested_band) {
+    await captureBandDecision({
+      gap, run_id: current.run_id, capture_key: eventId, actor: args.actor, workspace_id: args.workspace_id,
+      priority_review_hash: reviewHash, suggested_band: current.suggested_band,
+      suggested_rationale: current.suggested_rationale, band: result.row.band as Band, rationale: reason,
+    });
   }
   return toRecord(result.row, result.state);
 }
@@ -881,26 +892,6 @@ export async function validatePlacement(args: ManualDecision & { band: Band }): 
   }), true);
 }
 
-/** Both validation surfaces observe the same proven model origin and saved event. */
-async function captureValidatedBand(current: PlacementRow | null | undefined, band: Band, rationale: string, actor: Actor, eventId: string, workspace_id?: string) {
-  if (current?.suggested_band && current.run_id) {
-    const gap = (await loadState().catch(() => null))?.gaps.find((candidate) => candidate.id === current.gap_id);
-    if (gap) {
-      await captureBandDecision({
-        gap: { id: gap.id, name: gap.name, statement: gap.statement },
-        run_id: current.run_id,
-        capture_key: eventId,
-        actor,
-        suggested_band: current.suggested_band,
-        suggested_rationale: current.suggested_rationale,
-        band,
-        rationale,
-        workspace_id,
-      });
-    }
-  }
-}
-
 /**
  * A person places a gap by hand, with no model run: typed axis scores (raw
  * 0–100 on each axis's own scale), a band, or both. With both plotted axes
@@ -910,7 +901,7 @@ async function captureValidatedBand(current: PlacementRow | null | undefined, ba
  * validation only while its band is unchanged.
  */
 export async function setPlacement(args: ManualDecision & {
-  axis_scores?: Record<string, number>; x_axis?: string; y_axis?: string; band?: Band; validate?: boolean;
+  axis_scores?: Record<string, number>; band?: Band; validate?: boolean;
 }): Promise<PlacementRecord> {
   requireDecisionReason(args.reason);
   const axes = await loadAxes();
@@ -919,24 +910,24 @@ export async function setPlacement(args: ManualDecision & {
     const axis = axes.axes.find((candidate) => candidate.id === id);
     if (!axis) throw new Error(`Unknown matrix axis ${id}.`);
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 100) {
-      throw new Error(`${axis.label} score must be a number from 0 to 100.`);
+      throw new TrustedApplicationError(`${DEFAULT_AXES.axes.find((candidate) => candidate.id === id)?.label ?? "Selected axis"} score must be a number from 0 to 100.`);
     }
     typed[id] = Math.round(value);
   }
   const xAxis = args.x_axis ? axes.axes.find((axis) => axis.id === args.x_axis) : undefined;
   const yAxis = args.y_axis ? axes.axes.find((axis) => axis.id === args.y_axis) : undefined;
-  if ((args.x_axis && !xAxis) || (args.y_axis && !yAxis)) throw new Error("Unknown matrix axis.");
-  if (xAxis && yAxis && xAxis.id === yAxis.id) throw new Error("Pick two different axes for the matrix.");
-  if (Object.keys(typed).length === 0 && !args.band) throw new Error("Give an axis score or a band to place the gap.");
+  if ((args.x_axis && !xAxis) || (args.y_axis && !yAxis)) throw new TrustedApplicationError("Unknown matrix axis.");
+  if (xAxis && yAxis && xAxis.id === yAxis.id) throw new TrustedApplicationError("Pick two different axes for the matrix.");
+  if (Object.keys(typed).length === 0 && !args.band) throw new TrustedApplicationError("Give an axis score or a band to place the gap.");
   return saveManualDecision(args, (current) => {
     const axis_scores = { ...((current?.axis_scores as Record<string, number>) ?? {}), ...typed };
     const quadrant = xAxis && yAxis && typeof axis_scores[xAxis.id] === "number" && typeof axis_scores[yAxis.id] === "number"
       ? quadrantBand({ xAxis, yAxis, scores: axis_scores }) : null;
     const band = args.band ?? quadrant ?? ((current?.band ?? current?.suggested_band) as Band | null);
-    if (!band) throw new Error("Give a band, or score both plotted axes so the quadrant sets it.");
+    if (!band) throw new TrustedApplicationError("Give a band, or score both plotted axes so the quadrant sets it.");
     return { band, axis_scores, human_axes: [...new Set([...humanAxesOf(current), ...Object.keys(typed)])],
       validated: Boolean(args.validate) || Boolean(current?.validated && current.band === band) };
-  }, Boolean(args.validate));
+  }, Boolean(args.validate), axes);
 }
 
 /** A drag is a reasoned score edit through the same audited owner as typed scores. */
@@ -947,10 +938,10 @@ export async function movePlacement(args: ManualDecision & {
   const axes = await loadAxes();
   const xAxis = axes.axes.find((axis) => axis.id === args.x_axis);
   const yAxis = axes.axes.find((axis) => axis.id === args.y_axis);
-  if (!xAxis || !yAxis) throw new Error("Unknown matrix axis.");
-  if (xAxis.id === yAxis.id) throw new Error("Pick two different axes for the matrix.");
+  if (!xAxis || !yAxis) throw new TrustedApplicationError("Unknown matrix axis.");
+  if (xAxis.id === yAxis.id) throw new TrustedApplicationError("Pick two different axes for the matrix.");
   if (![args.x, args.y].every((value) => Number.isFinite(value) && value >= 0 && value <= 100)) {
-    throw new Error("A matrix position needs two numbers from 0 to 100.");
+    throw new TrustedApplicationError("A matrix position needs two numbers from 0 to 100.");
   }
   return setPlacement({ ...args, axis_scores: {
     [xAxis.id]: scoreFromFavourability(xAxis, args.x), [yAxis.id]: scoreFromFavourability(yAxis, args.y),

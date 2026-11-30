@@ -21,7 +21,7 @@ afterEach(() => { act(() => root.unmount()); host.remove(); document.body.innerH
 function actions(mayPrioritize = true) { act(() => root.render(createElement(GapPriorityActions, { gap, xAxis: axes[0], yAxis: axes[1], identity, mayPrioritize }))); }
 async function click(text: string) { const button = [...document.querySelectorAll("button")].find(button => button.textContent === text)!; expect(button).toBeTruthy(); await act(async () => button.click()); }
 async function submit(confirm: boolean, ok = true) {
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(ok ? { ok: true, placement: { validated: confirm } } : { error: "Save refused" }), { status: ok ? 200 : 409 })));
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(ok ? { ok: true, placement: { validated: confirm } } : { safe_error: true, request_outcome: "rejected", error: "Save refused" }), { status: ok ? 200 : 409 })));
   await click("Edit scores");
   const form = document.querySelector("form")!;
   (form.querySelector('[name="reason"]') as HTMLTextAreaElement).value = "Reviewed evidence";
@@ -33,7 +33,38 @@ it("groups the sequence around axes and placement, with AI off", () => {
   const headings = [...host.querySelectorAll("h2")].map(node => node.textContent);
   expect(headings).toEqual(expect.arrayContaining(["1. Choose axes", "2. Review placement"]));
   expect(host.textContent).toContain("Changing axes changes the plotted view");
+  const help = [...host.querySelectorAll("details")].find(node => node.querySelector("summary")?.textContent === "How matrix placement works")!;
+  expect(help).toBeTruthy();
+  expect(help.open).toBe(false);
+  const axisChoices = [...host.querySelectorAll('[data-testid="matrix-axes"] select')].map(node => (node as HTMLSelectElement).value);
+  expect(axisChoices).toHaveLength(2);
+  act(() => help.querySelector("summary")!.click());
+  expect(help.open).toBe(true);
+  expect(help.textContent).toContain("The quadrant only suggests a priority");
+  expect([...host.querySelectorAll('[data-testid="matrix-axes"] select')].map(node => (node as HTMLSelectElement).value)).toEqual(axisChoices);
+  expect(router.refresh).not.toHaveBeenCalled();
   expect(host.textContent).not.toMatch(/Re-suggest|AI/);
+});
+it("keeps axis choices mounted when optional placement help opens and closes", () => {
+  act(() => root.render(createElement(AxisChooser, { scope: "all", scopeLabel: "all settings", axes, gapIds: ["g1"], identity, mayPrioritize: true, submitLabel: "Place gaps" })));
+  const details = host.querySelector("details")!;
+  const summary = details.querySelector("summary")!;
+  const selects = host.querySelectorAll("select");
+  expect(details.open).toBe(false);
+  expect(host.textContent).toContain("Saved priorities apply across all settings");
+  act(() => {
+    selects[0]!.value = "impact";
+    selects[0]!.dispatchEvent(new Event("change", { bubbles: true }));
+    selects[1]!.value = "urgency";
+    selects[1]!.dispatchEvent(new Event("change", { bubbles: true }));
+    summary.click();
+  });
+  expect(details.open).toBe(true);
+  act(() => summary.click());
+  expect(details.open).toBe(false);
+  expect(host.querySelectorAll("select")[0]?.value).toBe("impact");
+  expect(host.querySelectorAll("select")[1]?.value).toBe("urgency");
+  expect(router.refresh).not.toHaveBeenCalled();
 });
 it.each([false, true])("reports a successful placement distinctly when confirm=%s", async confirm => {
   actions(); await submit(confirm);
@@ -56,8 +87,11 @@ it("hides mutation controls from a view-only role", () => {
 });
 
 it("confirms an existing draft with a reason and reports confirmation", async () => {
-  actions();
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })));
+  act(() => root.render(createElement(GapPriorityActions, {
+    gap, setting: "1L", xAxis: axes[0], yAxis: axes[1], identity, mayPrioritize: true,
+  })));
+  const send = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+  vi.stubGlobal("fetch", send);
   await click("Validate priority");
   const form = document.querySelector("form")!;
   await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
@@ -65,6 +99,9 @@ it("confirms an existing draft with a reason and reports confirmation", async ()
   expect(router.refresh).not.toHaveBeenCalled();
   (form.querySelector('[name="reason"]') as HTMLTextAreaElement).value = "Reviewed all settings";
   await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  expect(JSON.parse(String(send.mock.calls[0]?.[1]?.body))).toMatchObject({
+    action: "validate_band", x_axis: "impact", y_axis: "urgency", displayed_axes: axes, setting: "1L",
+  });
   expect(host.querySelector('[role="status"]')?.textContent).toBe("Priority validated across all settings.");
 });
 it("clears the previous success when a later save fails", async () => {
@@ -94,7 +131,7 @@ it("explains review and confirmation in the axis chooser without AI", () => {
   expect((host.querySelector("button") as HTMLButtonElement).disabled).toBe(true);
 });
 it("keeps failed matrix moves in review without a success message", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "Move refused" }), { status: 409 })));
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ safe_error: true, request_outcome: "rejected", error: "Move refused" }), { status: 409 })));
   act(() => root.render(createElement(PrioritizeMatrix, { scope: "all", gaps: [gap], axes, xAxis: axes[0], yAxis: axes[1], identity, mayPrioritize: true })));
   const point = host.querySelector('button[data-gap-id="g1"]')!;
   await act(async () => point.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));

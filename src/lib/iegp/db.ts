@@ -3,6 +3,7 @@ import postgres from "postgres";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { sql } from "drizzle-orm";
 import * as schema from "./schema";
+import { inEvaluationIsolation } from "@/modules/kernel/evaluation-isolation";
 import { currentSchema, DEFAULT_SCHEMA } from "@/modules/workspaces/context";
 import { workspaceTableStatements } from "./workspace-tables";
 import { legacyPlanCarryOverStatements } from "./legacy-plan";
@@ -14,6 +15,7 @@ const DEFAULT_URL =
 const globalForDb = globalThis as unknown as {
   pg?: ReturnType<typeof postgres>;
   platformPg?: ReturnType<typeof postgres>;
+  advisoryPg?: ReturnType<typeof postgres>;
   drizzle?: ReturnType<typeof drizzle<typeof schema>>;
   sharedDrizzle?: ReturnType<typeof drizzle<typeof schema>>;
   schemaLookup?: (workspaceId: string) => Promise<string | null>;
@@ -23,7 +25,46 @@ const globalForDb = globalThis as unknown as {
 };
 
 /** A workspace transaction the current async call chain runs inside (see `withWorkspaceTransaction`). */
-type AmbientTransaction = { tx: postgres.TransactionSql; schema: string; done: boolean };
+type AmbientTransaction = {
+  tx: postgres.TransactionSql;
+  schema: string;
+  done: boolean;
+  owner: TransactionOwner;
+};
+
+type TransactionOwner = {
+  assertActive: () => void;
+  run: <T>(fn: () => T | PromiseLike<T>) => Promise<T>;
+};
+
+/**
+ * postgres.js rejects begin on socket closure while its callback can still be
+ * awaiting external work. Guard queries and keep a detached callback from
+ * asking the driver to commit or roll back on a reused connection.
+ */
+async function withOwnedConnection<T>(
+  pool: ReturnType<typeof postgres>,
+  work: (tx: postgres.TransactionSql, owner: TransactionOwner) => Promise<T>,
+): Promise<T> {
+  let active = true;
+  const owner: TransactionOwner = {
+    assertActive() {
+      if (!active) throw new Error("The module run execution lock was lost.");
+    },
+    run: <R>(fn: () => R | PromiseLike<R>) => new Promise<R>((resolve, reject) => {
+      owner.assertActive();
+      Promise.resolve(fn()).then(
+        value => { if (active) resolve(value); },
+        error => { if (active) reject(error); },
+      );
+    }),
+  };
+  try {
+    return (await pool.begin(tx => owner.run(() => work(tx, owner)))) as T;
+  } finally {
+    active = false;
+  }
+}
 
 /** One store per process: Next bundles routes separately, like the workspace scope (context.ts). */
 const ambient: AsyncLocalStorage<AmbientTransaction> = (globalForDb.ambientTransaction ??=
@@ -186,6 +227,7 @@ const router = {
       const name = await resolveSchema();
       const open = transactionFor(name);
       if (open) {
+        open.owner.assertActive();
         const pending = open.tx.unsafe(query, params as never);
         return values ? pending.values() : pending;
       }
@@ -207,14 +249,18 @@ const router = {
     const name = await resolveSchema();
     const open = transactionFor(name);
     // Nested: a savepoint, so the inner block can fail alone and the outer one still commits.
-    if (open) return open.tx.savepoint((sp) => runAmbient({ tx: sp, schema: name, done: false }, () => fn(sp)));
+    if (open) {
+      open.owner.assertActive();
+      return open.tx.savepoint(sp => open.owner.run(() =>
+        runAmbient({ ...open, tx: sp, done: false }, () => fn(sp))));
+    }
     // Tables exist before the transaction opens: DDL rolled back with it would be
     // remembered as done, and the pool may have no second connection for it.
     if (name === DEFAULT_SCHEMA) await ensureCurrentSchemaTables();
-    return client().begin(async (tx) => {
+    return withOwnedConnection(client(), async (tx, owner) => {
       // SET LOCAL ends with the transaction, so the connection comes back clean.
       if (name !== DEFAULT_SCHEMA) await tx.unsafe(`set local search_path to ${quoteSchema(name)}`);
-      return runAmbient({ tx, schema: name, done: false }, () => fn(tx));
+      return runAmbient({ tx, schema: name, done: false, owner }, () => fn(tx));
     });
   },
 };
@@ -244,6 +290,39 @@ export async function withWorkspaceTransaction<T>(fn: () => Promise<T>): Promise
   // pool would wait on it while it waits on the DDL.
   if (!inWorkspaceTransaction()) await globalForDb.beforeWorkspaceTransaction?.();
   return (await router.begin(() => fn())) as T;
+}
+
+/** Capture this transaction so a send can verify its original PostgreSQL connection. */
+export function transactionLivenessCheck(): () => Promise<void> {
+  const store = ambient.getStore();
+  if (!store || store.done) throw new Error("An open workspace transaction is required.");
+  return async () => {
+    store.owner.assertActive();
+    if (store.done) throw new Error("The module run transaction ended.");
+    await store.tx`select 1`;
+    store.owner.assertActive();
+  };
+}
+
+type AdvisoryLock = {
+  assertLive: () => Promise<void>;
+  withOwnership: <T>(fn: () => Promise<T>) => Promise<T>;
+};
+
+/** Hold an advisory lock and allow specific writes to commit in its transaction. */
+export async function withIndependentAdvisoryLock<T>(name: string, key: string, fn: (lock: AdvisoryLock) => Promise<T>): Promise<T> {
+  // Comparison can overlap a newer attempt. Its lock must leave the workspace
+  // and platform pools free for both attempts to finish their short DB writes.
+  const options = connectOptions("workspace");
+  const pool = globalForDb.advisoryPg ??= postgres(DEFAULT_URL, { ...options, max: Math.max(2, options.max) });
+  return withOwnedConnection(pool, async (tx, owner) => {
+    const [lock] = await tx`select pg_try_advisory_xact_lock(hashtextextended(${key}, 0)) as locked`;
+    if (!lock?.locked) throw new Error("The module run execution lock is unavailable.");
+    await tx.unsafe(`set local search_path to ${name === DEFAULT_SCHEMA ? DEFAULT_SCHEMA : quoteSchema(name)}`);
+    const store = { tx, schema: name, done: false, owner };
+    const assertLive = ambient.run(store, transactionLivenessCheck);
+    return fn({ assertLive, withOwnership: (work) => runAmbient({ ...store }, work) });
+  });
 }
 
 /** Registered by the kernel: platform setup that must finish before a workspace transaction opens. */
@@ -446,6 +525,8 @@ function iegpStatements(): string[] {
     "ALTER TABLE gaps ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}'::jsonb",
     "ALTER TABLE tactics ADD COLUMN IF NOT EXISTS custom_type jsonb",
     "ALTER TABLE gaps ADD COLUMN IF NOT EXISTS number integer",
+    "ALTER TABLE tactics ADD COLUMN IF NOT EXISTS block_id text",
+    "ALTER TABLE gap_suggestions ADD COLUMN IF NOT EXISTS block_id text",
     "ALTER TABLE tactics ADD COLUMN IF NOT EXISTS source_quote text NOT NULL DEFAULT ''",
     "ALTER TABLE needs ALTER COLUMN confidence DROP NOT NULL",
     // KAN-74/75: a new source on a validated gap, and gaps split from a shared question.
@@ -461,7 +542,13 @@ function iegpStatements(): string[] {
     "ALTER TABLE needs ADD COLUMN IF NOT EXISTS run_id text",
     "ALTER TABLE needs ADD COLUMN IF NOT EXISTS candidate_row_id text",
     "ALTER TABLE needs ADD COLUMN IF NOT EXISTS block_id text",
+    "ALTER TABLE needs ADD COLUMN IF NOT EXISTS observed_block_ids jsonb",
     "ALTER TABLE needs ADD COLUMN IF NOT EXISTS source_basis_text text",
+    "ALTER TABLE needs ADD COLUMN IF NOT EXISTS source_context jsonb",
+    "ALTER TABLE gap_suggestions ADD COLUMN IF NOT EXISTS block_id text",
+    "ALTER TABLE gap_suggestions ADD COLUMN IF NOT EXISTS source_context jsonb",
+    "ALTER TABLE tactics ADD COLUMN IF NOT EXISTS block_id text",
+    "ALTER TABLE tactics ADD COLUMN IF NOT EXISTS source_context jsonb",
     "ALTER TABLE gap_versions ADD COLUMN IF NOT EXISTS snapshot jsonb",
     // KAN-15: per-prefix id counters that only move up, so ids are never reissued.
     "CREATE TABLE IF NOT EXISTS id_counters (key text PRIMARY KEY, last bigint NOT NULL)",
@@ -504,11 +591,14 @@ export function onWorkspaceBootstrap(hook: BootstrapHook): () => void {
 }
 
 const bootstrapped = new Map<string, Promise<void>>();
+const planCarryOver = new Map<string, Promise<void>>();
 
-/** Forgets that `name` (or every schema) was bootstrapped, so its DDL runs again on next use. */
+/** Forget schema setup and legacy plan migration so they run again on next use. */
 export function forgetSchemaBootstrap(name?: string) {
-  if (name) bootstrapped.delete(name);
-  else bootstrapped.clear();
+  for (const completed of [bootstrapped, planCarryOver]) {
+    if (name) completed.delete(name);
+    else completed.clear();
+  }
 }
 
 /**
@@ -522,23 +612,25 @@ async function loadModules() {
 async function bootstrap(run: RunStatement) {
   await run("set client_min_messages to warning");
   for (const stmt of iegpStatements()) await run(stmt);
-  // The retired priority board and roadmap carry over into S8 and mappings (KAN-17).
-  for (const stmt of legacyPlanCarryOverStatements()) await run(stmt);
   for (const hook of [...bootstrapHooks]) await hook(run);
+}
+
+async function carryOverLegacyPlan(run: RunStatement) {
+  for (const stmt of legacyPlanCarryOverStatements()) await run(stmt);
 }
 
 /**
  * Runs `build` once per schema per process. A failure is forgotten, so the
  * next call retries instead of one DB blip breaking the process for good.
  */
-function once(name: string, build: () => Promise<void>): Promise<void> {
-  let ready = bootstrapped.get(name);
+function once(completed: Map<string, Promise<void>>, name: string, build: () => Promise<void>): Promise<void> {
+  let ready = completed.get(name);
   if (!ready) {
     const attempt = build();
     ready = attempt;
-    bootstrapped.set(name, attempt);
+    completed.set(name, attempt);
     attempt.catch(() => {
-      if (bootstrapped.get(name) === attempt) bootstrapped.delete(name);
+      if (completed.get(name) === attempt) completed.delete(name);
     });
   }
   return ready;
@@ -547,11 +639,16 @@ function once(name: string, build: () => Promise<void>): Promise<void> {
 /** Creates a workspace schema and every table in it, once per process. */
 export async function ensureWorkspaceSchema(name: string): Promise<void> {
   if (!/^ws_[a-z0-9_]+$/.test(name)) throw new Error(`Not a workspace schema: ${name}`);
-  await once(name, async () => {
+  await once(bootstrapped, name, async () => {
     await loadModules();
     await client().unsafe(`CREATE SCHEMA IF NOT EXISTS "${name}"`);
     await onSchema(name, (pg) => bootstrap((statement) => pg.unsafe(statement)));
   });
+  // The legacy migration writes placements, mappings and audit rows. Defer it
+  // until ordinary workspace use even when a diagnostic applied the table DDL.
+  if (!inEvaluationIsolation()) {
+    await once(planCarryOver, name, () => onSchema(name, (pg) => carryOverLegacyPlan((statement) => pg.unsafe(statement))));
+  }
 }
 
 /**
@@ -561,10 +658,13 @@ export async function ensureWorkspaceSchema(name: string): Promise<void> {
 export async function ensureCurrentSchemaTables(): Promise<void> {
   const name = await currentSchemaName();
   if (name !== DEFAULT_SCHEMA) return ensureWorkspaceSchema(name);
-  await once(DEFAULT_SCHEMA, async () => {
+  await once(bootstrapped, DEFAULT_SCHEMA, async () => {
     await loadModules();
     await bootstrap((statement) => client().unsafe(statement));
   });
+  if (!inEvaluationIsolation()) {
+    await once(planCarryOver, DEFAULT_SCHEMA, () => carryOverLegacyPlan((statement) => client().unsafe(statement)));
+  }
 }
 
 /**

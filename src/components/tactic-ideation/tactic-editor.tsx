@@ -19,7 +19,7 @@ import {
 import { postJson } from "@/lib/post-json";
 
 const FIELD = "h-8 w-full rounded-lg border border-input bg-card px-2.5 text-callout text-foreground";
-const LABEL = "grid gap-1 text-caption font-semibold text-muted-foreground";
+const LABEL = "grid gap-1 text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground";
 
 /** The plain fields that go through `modify_tactic`; status has its own lock. */
 const TEXT_FIELDS = ["name", "type", "evidence_question", "population", "intervention", "comparator", "outcomes", "study_design", "data_source", "geography", "start_date", "evidence_available", "budget", "owner", "function"] as const;
@@ -32,7 +32,7 @@ async function post(body: Record<string, unknown>) {
   const res = await postJson("/api/iegp", body);
   if (res.ok) return null;
   const json = res.json as { error?: string };
-  return json.error ?? `Could not save (${res.status}).`;
+  return json.error ?? "We couldn’t confirm this action. Check the current state before repeating it.";
 }
 
 export function TacticEditor({
@@ -227,7 +227,7 @@ export function TacticEditor({
           />
         </label>
         {error ? (
-          <p role="alert" className="text-callout text-destructive">
+          <p role="alert" className="text-sm text-destructive">
             {error}
           </p>
         ) : null}

@@ -18,7 +18,7 @@ export default async function NeedsPage() {
     loadState(),
     sessionContext(),
     listRejectedGapCandidates(),
-    aiSectionEnabled("gap_extraction").catch(() => false),
+    aiSectionEnabled("gap_extraction"),
   ]);
   const identity: ActionIdentity = {
     signed_in: session.signed_in,
@@ -45,7 +45,7 @@ export default async function NeedsPage() {
           const rows = state.needs.filter((n) => n.status === status);
           return (
             <section key={status}>
-              <h2 className="mb-2 text-caption font-semibold text-muted-foreground">
+              <h2 className="mb-2 text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">
                 {status} ({rows.length})
               </h2>
               {rows.length === 0 ? (
@@ -188,7 +188,7 @@ export default async function NeedsPage() {
         {/* With AI off nothing new is rejected; the list shows only if earlier runs left some. */}
         {ai || rejected.length > 0 ? (
         <section>
-          <h2 className="mb-2 text-caption font-semibold text-muted-foreground">
+          <h2 className="mb-2 text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">
             Rejected by the AI ({pendingRejected.length})
           </h2>
           <p className="mb-3 text-callout leading-5 text-muted-foreground">
@@ -206,12 +206,14 @@ export default async function NeedsPage() {
                     <p className="text-body text-foreground">{row.name}</p>
                     <p className="mt-1 text-callout leading-5 text-foreground">{row.statement}</p>
                     <p className="mt-1 text-callout text-muted-foreground">
-                      “{row.source_quote}” · {source?.title ?? row.source_id}
+                      {row.source_quote ? <>“{row.source_quote}” · </> : null}
+                      {source?.title ?? row.source_id}
+                      {row.source_context ? <> · {row.source_context.heading ? `${row.source_context.heading} · ` : ""}{row.source_context.location}</> : null}
                     </p>
                     <p className="mt-1 text-caption text-muted-foreground">
-                      AI reason: {row.critic_note} · score {row.score}
+                      {row.citation_error ?? <>AI reason: {row.critic_note} · score {row.score}</>}
                     </p>
-                    <div className="mt-2">
+                    {!row.citation_error ? <div className="mt-2">
                       <ActionDialog
                         endpoint="/api/iegp"
                         payload={{ action: "promote_gap_candidate", candidate_id: row.id }}
@@ -231,7 +233,7 @@ export default async function NeedsPage() {
                           },
                         ]}
                       />
-                    </div>
+                    </div> : null}
                   </article>
                 );
               })}

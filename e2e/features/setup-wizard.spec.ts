@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { ACTOR } from "../support/synapse";
+import { ACTOR, selectedWorkspaceId } from "../support/synapse";
 
 /**
  * The IEGP setup wizard, end to end: a new workspace lands on /setup?new=1,
@@ -15,7 +15,7 @@ import { ACTOR } from "../support/synapse";
 const ASSET = `E2E Nova ${Date.now().toString(36)}`;
 
 async function reset(page: Page) {
-  const res = await page.request.post("/api/iegp", { data: { ...ACTOR, action: "reset" } });
+  const res = await page.request.post("/api/iegp", { data: { ...ACTOR, action: "reset", expected_workspace_id: await selectedWorkspaceId(page.request) } });
   expect(res.ok()).toBeTruthy();
 }
 
@@ -73,6 +73,13 @@ test.describe.serial("IEGP setup wizard", () => {
     await page.getByLabel(/Planning cycle end/).fill("2027-12-31");
     await continueTo(page, "setup-step-objectives");
 
+    // Continue has saved the pre-objective draft. Reloading must still allow
+    // first creation without asking for a revision reason. Leave ?new=1,
+    // which intentionally opens the welcome step, before reloading the draft.
+    await page.goto("/setup");
+    await page.reload();
+    await expect(page.getByTestId("setup-step-objectives")).toBeVisible();
+
     // Objectives & key decisions
     await page.getByRole("button", { name: /add objective/i }).click();
     await page.getByLabel(/^Objective 1/).fill("Win HTA in EU5");
@@ -80,8 +87,51 @@ test.describe.serial("IEGP setup wizard", () => {
     await page.keyboard.press("Space");
     await page.getByLabel(/Key decision/).fill("EU5 HTA filing");
     await page.getByLabel(/Decision date/).fill("2028-03-01");
-    await page.getByLabel("Reason for objective changes").fill("Record the initial HTA objective");
+    await expect(page.getByLabel("Reason for objective changes")).toHaveCount(0);
     await continueTo(page, "setup-step-landscape");
+
+    // The server response becomes the baseline immediately: a second edit
+    // requires a reason even while this setup is still incomplete.
+    await page.getByRole("button", { name: /Objectives & decisions$/ }).click();
+    await page.getByLabel(/Key decision/).fill("EU5 HTA committee filing");
+    await expect(page.getByLabel("Reason for objective changes")).toHaveCount(0);
+    const saveButton = page.getByRole("button", { name: "Continue", exact: true });
+    let revisionRequests = 0;
+    const countRevision = (request: import("@playwright/test").Request) => {
+      if (request.url().endsWith("/api/iegp") && (request.postData() ?? "").includes("save_product_setup")) revisionRequests++;
+    };
+    page.on("request", countRevision);
+    await saveButton.click();
+    const reasonDialog = page.getByRole("dialog", { name: "Reason for objective changes" });
+    const reason = reasonDialog.getByLabel("Reason for objective changes");
+    await expect(reasonDialog).toBeVisible();
+    await expect(reason).toBeFocused();
+    await reasonDialog.getByRole("button", { name: "Save and continue" }).click();
+    await expect(reasonDialog.getByRole("alert")).toContainText("meaningful reason");
+    await reason.fill("The committee confirmed the filing scope");
+
+    // Shared Dialog traps keyboard focus and returns it to the save control.
+    for (let tab = 0; tab < 5; tab++) {
+      await page.keyboard.press("Tab");
+      await expect.poll(() => reasonDialog.evaluate(element => element.contains(document.activeElement))).toBe(true);
+    }
+    await page.keyboard.press("Escape");
+    await expect(reasonDialog).toHaveCount(0);
+    await expect(saveButton).toBeFocused();
+    for (const dismiss of ["Cancel", "Close"]) {
+      await saveButton.click();
+      await expect(reason).toHaveValue("The committee confirmed the filing scope");
+      await reasonDialog.getByRole("button", { name: dismiss, exact: true }).click();
+      await expect(reasonDialog).toHaveCount(0);
+      await expect(page.getByLabel(/Key decision/)).toHaveValue("EU5 HTA committee filing");
+      await expect(saveButton).toBeFocused();
+    }
+    expect(revisionRequests).toBe(0);
+    await saveButton.click();
+    await reasonDialog.getByRole("button", { name: "Save and continue" }).click();
+    await expect(page.getByTestId("setup-step-landscape")).toBeVisible();
+    expect(revisionRequests).toBe(1);
+    page.off("request", countRevision);
 
     // Evidence landscape
     await page.getByRole("radio", { name: "High" }).first().focus();
@@ -119,11 +169,18 @@ test.describe.serial("IEGP setup wizard", () => {
     await page.getByRole("button", { name: /^continue$/i }).click();
     const review = page.getByTestId("setup-step-review");
     await expect(review).toBeVisible();
-    for (const text of [ASSET, "Immunology", "US, Japan", "J. Park", "EU5 HTA filing", "NICE", "HEOR (L. Chen)", "1L, Perioperative"]) {
+    for (const text of [ASSET, "Immunology", "US, Japan", "J. Park", "EU5 HTA committee filing", "NICE", "HEOR (L. Chen)", "1L, Perioperative"]) {
       await expect(review).toContainText(text);
     }
 
+    // Finishing persists the complete setup before starting the tour. Wait for
+    // that save itself so a slow database cannot look like failed navigation.
+    const completedSetup = page.waitForResponse(
+      (res) => res.url().endsWith("/api/iegp") && res.request().method() === "POST" && (res.request().postData() ?? "").includes("save_product_setup"),
+    );
     await page.getByRole("button", { name: /finish & start walkthrough/i }).click();
+    const completedResponse = await completedSetup;
+    expect(completedResponse.ok(), await completedResponse.text()).toBeTruthy();
     await expect(page).toHaveURL(/place=gaps/);
     const tour = page.getByTestId("walkthrough");
     await expect(tour).toBeVisible();

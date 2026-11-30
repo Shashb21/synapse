@@ -34,12 +34,16 @@ export default defineConfig({
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,
+  // Cold Next.js routes on hosted runners can exceed Playwright's 5s default.
+  // Assertions still poll for real UI state; local feedback keeps its usual limit.
+  expect: { timeout: process.env.CI ? 15_000 : 5_000 },
   use: {
     baseURL,
     trace: "on-first-retry",
   },
   webServer: {
-    command: `npx next dev --hostname 127.0.0.1 --port ${port}`,
+    // CI cold-route compilation needs a bundler that fits the hosted runner memory limit.
+    command: `npx next dev${process.env.CI ? " --webpack" : ""} --hostname 127.0.0.1 --port ${port}`,
     url: baseURL,
     // Off by default, so the suite never attaches to a server on the dev database.
     reuseExistingServer: process.env.E2E_REUSE === "1",

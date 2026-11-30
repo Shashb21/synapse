@@ -27,6 +27,8 @@ export type ActionField = {
   placeholder?: string;
   hint?: string;
   required?: boolean;
+  /** Send one trimmed nonempty value per line as a JSON array. */
+  serialize?: "lines";
   /** Checks the typed value before anything is sent; returns the message to show, or null. */
   validate?: (value: string) => string | null;
 };
@@ -112,6 +114,7 @@ export function ActionDialog({
   }
   const [dirty, setDirty] = useState(false);
   const [pending, setPending] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [invalidField, setInvalidField] = useState<string | null>(null);
   const errorId = `${formId}-error`;
@@ -119,6 +122,7 @@ export function ActionDialog({
   const [actorFunction, setActorFunction] = useState<ActorFunction>(identity.actor_function);
 
   async function submit(form: HTMLFormElement) {
+    if (pending || refreshing || unconfirmed) return;
     const data = new FormData(form);
     const rationale = String(data.get(rationaleFieldName) ?? "").trim();
     setError(null);
@@ -137,7 +141,7 @@ export function ActionDialog({
     const typed: Record<string, string> = {};
     for (const field of openedFields) {
       const value = data.get(field.name);
-      if (value !== null) extra[field.name] = field.type === "number" ? Number(value) : String(value);
+      if (value !== null) extra[field.name] = field.serialize === "lines" ? String(value).split(/\r?\n/).map(line => line.trim()).filter(Boolean) : field.type === "number" ? Number(value) : String(value);
       typed[field.name] = String(value ?? "");
       if (field.required && !String(value ?? "").trim()) {
         setInvalidField(field.name);
@@ -170,7 +174,8 @@ export function ActionDialog({
     const json = res.json as Record<string, unknown> & { error?: string };
     setPending(false);
     if (!res.ok) {
-      setError(json.error ?? "Action failed");
+      setUnconfirmed(res.outcome === "unknown");
+      setError(json.error ?? "We couldn’t complete this change. Check the current state before trying again.");
       return;
     }
     setError(null);
@@ -308,13 +313,14 @@ export function ActionDialog({
               </div>
             ) : null}
             {error ? (
-              <p id={errorId} role="alert" className="text-callout text-destructive">
+              <p id={errorId} role="alert" className="text-sm text-destructive">
                 {error}
               </p>
             ) : null}
           </div>
           <DialogFooter>
-            <Button type="submit" size="sm" disabled={pending || refreshing}>
+            {unconfirmed ? <Button type="button" size="sm" variant="outline" onClick={() => window.location.reload()}>Check current state</Button> : null}
+            <Button type="submit" size="sm" disabled={pending || refreshing || unconfirmed}>
               {pending || refreshing ? "Saving…" : (confirmLabel ?? "Save")}
             </Button>
           </DialogFooter>

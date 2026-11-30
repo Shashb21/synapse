@@ -156,10 +156,11 @@ describe("IEGP engine", () => {
     expect(computeGapStatus([supportedFull], [planned])).toBe("validated_addressed");
     // A model verdict of Full that no human has locked stays Partial.
     expect(computeGapStatus([cov("full", {})], [planned])).toBe("validated_partial");
-    // Partial, limited or not-yet-assessed coverage is Partial.
+    // Recorded partial and limited verdicts establish some contribution.
     expect(computeGapStatus([cov("partial", {})], [planned])).toBe("validated_partial");
     expect(computeGapStatus([cov("limited", {})], [planned])).toBe("validated_partial");
-    expect(computeGapStatus([cov("unassessed", {})], [planned])).toBe("validated_partial");
+    // A relationship awaiting assessment cannot establish contribution.
+    expect(computeGapStatus([cov("unassessed", {})], [planned])).toBe("validated_open");
     // Not relevant is no coverage at all.
     expect(computeGapStatus([cov("not_relevant", {})], [planned])).toBe("validated_open");
     expect(computeGapStatus([], [planned])).toBe("validated_open");
@@ -425,12 +426,18 @@ We need to understand comparative effectiveness of Velmara versus regional stand
     expect(blocks.every((b) => b.heading !== "HEOR stakeholder interviews")).toBe(true);
   });
 
+  it("leaves coverage recall unscored when there are no gold mappings", () => {
+    expect(coverageEval([], []).recall).toBeNull();
+    expect(coverageEval([{ gap_id: "g", tactic_id: "t", overall: "partial" }], []).recall).toBeNull();
+  });
+
   it("scores gold coverage overall degrees", () => {
     const result = coverageEval(
       [{ gap_id: "g", tactic_id: "t", overall: "partial" }],
       [{ gap_id: "g", tactic_id: "t", overall: "partial" }],
     );
     expect(result.exact).toBe(1);
+    expect(result.recall).toBe(1);
     expect(result.wrong).toBe(0);
   });
 

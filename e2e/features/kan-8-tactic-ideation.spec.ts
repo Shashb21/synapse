@@ -7,8 +7,9 @@ import {
   planState,
   firstOpenGap,
   planAction,
+  preparePrioritizationInventory,
   runStage,
-  seedMapped,
+  seedPrioritizable,
   validateBandHigh,
 } from "../support/synapse";
 import { freshWorkspace } from "../support/session";
@@ -22,7 +23,7 @@ test.describe("Tactic Ideation place", () => {
   let low: { gap_id: string; name: string } | null = null;
 
   test.beforeAll(async ({ request }) => {
-    await seedMapped(request);
+    await seedPrioritizable(request);
     await runStage(request, "S8");
     high = await firstOpenGap(request);
     await validateBandHigh(request, high.gap_id, "Blocks the EU5 submission, so it is High");
@@ -185,12 +186,19 @@ test.describe("Retained tactic discovery (KAN-137)", () => {
     await expect(tacticPanel).toBeHidden();
     const planned = await request.get(`/api/tactics/${tacticId}`).then(response => response.json());
     expect(planned.tactic.status).toBe("planned");
-    // Planning preserves a person's earlier Open assessment; explicitly review the new coverage.
-    await page.goto(`/gaps/${gapId}`);
-    await page.getByRole("button", { name: "Change status of this gap (currently Open)", exact: true }).click();
-    const coverageReview = page.getByRole("dialog", { name: "Override gap status", exact: true });
-    await coverageReview.getByRole("button", { name: "Clear override", exact: true }).click();
-    await expect(coverageReview).toBeHidden();
+    // Planned work is relevant but starts unassessed, so it remains Open until
+    // a reviewer records the partial-coverage judgement.
+    const beforeCoverageReview = await request.get(`/api/gaps/${gapId}`).then(response => response.json());
+    expect(beforeCoverageReview.coverage_status.shown).toBe("validated_open");
+    const initialCoverage = beforeCoverageReview.coverages.find((row: { tactic_id: string }) => row.tactic_id === tacticId)!;
+    expect(initialCoverage, "planned tactic should retain its gap coverage relationship").toBeTruthy();
+    await iegpAction(request, {
+      action: "lock_overall",
+      coverage_id: initialCoverage.id,
+      ...await coverageOpeningTokens(request, tacticId, initialCoverage.id),
+      overall: "partial",
+      rationale: "The planned cohort covers only part of the comparator question",
+    });
     await page.goto("/?place=tactics");
     const partial = await request.get(`/api/gaps/${gapId}`).then(response => response.json());
     expect(partial.coverage_status.shown).toBe("validated_partial");
@@ -200,7 +208,7 @@ test.describe("Retained tactic discovery (KAN-137)", () => {
     await expect(existing).toContainText("Partially Addressed");
     await expect(existing).toContainText("Tactic planned");
     await expect(existing).toContainText("Lifecycle: planned");
-    await expect(existing).toContainText("Coverage: Not yet assessed");
+    await expect(existing).toContainText("Coverage: Partial");
     await expect(existing).toContainText("Evidence availability:");
     const trigger = existing.getByRole("link", { name: /Retained comparison evidence/ });
     await trigger.focus();
@@ -245,8 +253,9 @@ test.describe("Retained tactic discovery (KAN-137)", () => {
     await page.setViewportSize({ width: 1280, height: 720 });
 
     // Priority editing serves Open gaps. Reopen through the existing relationship editor first.
-    const initialLink = planned.coverages.find((row: { gap_id: string }) => row.gap_id === gapId);
-    await iegpAction(request, { action: "lock_overall", coverage_id: initialLink.id, expected_relationship: initialLink.relationship_version, expected_version: initialLink.review_version, overall: "not_relevant", rationale: "Review shows this cohort does not cover the remaining comparison" });
+    const currentLink = (await request.get(`/api/gaps/${gapId}`).then(response => response.json())).coverages.find((row: { tactic_id: string }) => row.tactic_id === tacticId)!;
+    await iegpAction(request, { action: "lock_overall", coverage_id: currentLink.id, ...await coverageOpeningTokens(request, tacticId, currentLink.id), overall: "not_relevant", rationale: "Review shows this cohort does not cover the remaining comparison" });
+    await iegpAction(request, { action: "validate_gap", gap_id: gapId, note: "Confirmed the revised Open evidence assessment" });
     for (const band of ["medium", "low"] as const) {
       await planAction(request, { action: "set_placement", gap_id: gapId, band, validate: true, rationale: `Review the ${band} priority after initial planning`, reason: "Evidence planning priorities have changed" });
       await page.reload();
@@ -321,6 +330,7 @@ test.describe("Retained tactic discovery (KAN-137)", () => {
     page.setDefaultTimeout(15_000);
     const added = await iegpAction(request, { action: "create_gap", name: "Renewed review comparison", statement: "Short-term evidence is missing", domain: "comparative_effectiveness", settings: "1L, 2L" });
     const reviewedId = String(added.id);
+    await preparePrioritizationInventory(request);
     await validateBandHigh(request, reviewedId, "The comparison still affects the committee decision");
     await planAction(request, { action: "add_proposal", gap_id: reviewedId, name: "Existing review option", type: "rwe_study", evidence_question: "What is comparative survival?", rationale: "Keep the earlier option available during review" });
     await page.goto(`/gaps/${reviewedId}`);
@@ -364,6 +374,7 @@ test.describe("Retained tactic discovery (KAN-137)", () => {
     const group = page.locator("section").filter({ has: page.getByRole("link", { name: "Renewed review comparison", exact: true }) }).first();
     await expect(group).toContainText("Existing options and planned work");
     await expect(group.getByRole("button", { name: "Add idea by hand", exact: true })).toHaveCount(0);
+    await iegpAction(request, { action: "validate_gap", gap_id: reviewedId, note: "Confirmed the revised evidence need" });
     await validateBandHigh(request, reviewedId, "Reviewed the changed context and retained High");
     await page.goto("/?place=tactics");
     const active = await openIdeationCard(page, reviewedId);

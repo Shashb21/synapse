@@ -30,9 +30,10 @@ const LEGEND_LABELS: Record<TimelineBand, string> = {
  * PNG export serialises this node on its own, with no stylesheet attached.
  */
 export const FALLBACK = {
-  high: "#d70015",
-  medium: "#c77700",
-  low: "#0a66d6",
+  // Priority is a single blue scale. Red remains reserved for schedule conflicts.
+  high: "#0a66d6",
+  medium: "#5c98dd",
+  low: "#a8c9ef",
   unprioritized: "#5e5e63",
   addressed: "#1f9d55",
   readout: "#0a66d6",
@@ -49,9 +50,9 @@ export const FALLBACK = {
 export type Palette = typeof FALLBACK;
 
 export const PALETTE_TOKENS: Record<keyof Palette, string> = {
-  high: "--chart-5",
-  medium: "--chart-4",
-  low: "--opportunity", // as on the prioritize matrix
+  high: "--timeline-priority-high",
+  medium: "--timeline-priority-medium",
+  low: "--timeline-priority-low",
   unprioritized: "--muted-foreground",
   addressed: "--known",
   readout: "--opportunity",

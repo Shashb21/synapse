@@ -1,10 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/modules";
 import { NoRouteError } from "@/modules/llm/provider";
 import type { ModuleContext, ResolvedRoute } from "@/modules/kernel/contracts";
 import { parseWithLlm, structureWithLlm, type RawUnit } from "@/lib/ingest/llm-structure";
-import { resolveParsePolicy } from "@/accuracy/modules/parse/parse-policy";
-import { parseModule as accuracyParseModule } from "@/accuracy/modules/parse/module";
 import { parseModule as s1ParseModule } from "@/modules/stages/s1-parse/module";
 
 /**
@@ -53,9 +51,232 @@ const good = (id: string) =>
   })[id];
 
 describe("LLM structuring", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("keeps a unit at the source-text cap as one prompt unit", async () => {
+    const text = "a".repeat(12_000);
+    const { ask, calls } = scripted((call) => ({
+      units: idsOf(call).map((id) => {
+        const row = (call.body.units as { unit: string; text: string }[]).find((unit) => unit.unit === id)!;
+        return { unit: id, blocks: [{ text: row.text, kind: "paragraph", heading: null }] };
+      }),
+    }));
+
+    const result = await structureWithLlm({
+      filename: "long.txt",
+      units: [{ location: { kind: "page", ref: "p.1" }, text }],
+      ask,
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body.units).toEqual([{ unit: "u1", location: "p.1", text }]);
+    expect(result.blocks).toEqual([{ text, kind: "paragraph", location: { kind: "page", ref: "p.1" } }]);
+  });
+
+  it("splits a unit over the cap before assigning prompt ids and keeps repeated text distinct", async () => {
+    const text = `${"same ".repeat(2_399)}sameXY`;
+    const { ask, calls } = scripted((call) => ({
+      units: idsOf(call).map((id) => {
+        const row = (call.body.units as { unit: string; text: string }[]).find((unit) => unit.unit === id)!;
+        return { unit: id, blocks: [{ text: row.text, kind: "paragraph", heading: null }] };
+      }),
+    }));
+
+    const result = await structureWithLlm({
+      filename: "long.txt",
+      units: [{ location: { kind: "page", ref: "p.1" }, text }],
+      ask,
+    });
+
+    expect(calls.map((call) => idsOf(call))).toEqual([["u1"], ["u2"]]);
+    const parts = calls.map((call) => (call.body.units as { text: string }[])[0]!.text);
+    expect(parts.join(""), "split pieces retain repeated source text in order").toBe(text);
+    expect(parts.every((part) => part.length <= 12_000)).toBe(true);
+    expect(parts).toEqual([`${"same ".repeat(2_399)}sameX`, "Y"]);
+    expect(result.blocks.map((block) => block.text).join("")).toBe(text);
+    expect(result.blocks.every((block) => block.location.ref === "p.1")).toBe(true);
+    expect(result.split_units).toEqual({ 0: { index: 0, text }, 1: { index: 0, text } });
+  });
+
+  it("does not split a UTF-16 surrogate pair and preserves accepted and dropped order", async () => {
+    const first = "x".repeat(11_999);
+    const text = `${first}😀tail`;
+    const { ask, calls } = scripted((call) => ({
+      units: idsOf(call).map((id) => {
+        const row = (call.body.units as { unit: string; text: string }[]).find((unit) => unit.unit === id)!;
+        return id === "u1"
+          ? { unit: id, blocks: [{ text: row.text, kind: "paragraph", heading: null }] }
+          : { unit: id, blocks: [], dropped_reason: "footer" };
+      }),
+    }));
+
+    const result = await structureWithLlm({
+      filename: "unicode.txt",
+      units: [{ location: { kind: "page", ref: "p.7" }, text }],
+      ask,
+    });
+
+    const parts = calls.map((call) => (call.body.units as { text: string }[])[0]!.text);
+    expect(parts).toEqual([first, "😀tail"]);
+    expect(parts.join(""), "surrogate-safe parts retain exact source order").toBe(text);
+    expect(parts[0]!.endsWith("\uD83D")).toBe(false);
+    expect(parts[1]!.startsWith("\uDE00")).toBe(false);
+    expect(result.blocks).toEqual([{ text: first, kind: "paragraph", location: { kind: "page", ref: "p.7" } }]);
+    expect(result.dropped).toEqual([{ location: "p.7", reason: "footer" }]);
+    expect(result.dropped_units).toEqual([{ location: "p.7", reason: "footer", text: "😀tail", occurrence_id: "u2" }]);
+  });
+
+  it("reconstructs accepted and dropped split pieces with boundary whitespace intact", async () => {
+    const accepted = `${"a".repeat(11_999)} `;
+    const dropped = " footer";
+    const { ask, calls } = scripted((call) => ({
+      units: idsOf(call).map((id) => {
+        const row = (call.body.units as { unit: string; text: string }[]).find((unit) => unit.unit === id)!;
+        return id === "u1"
+          ? { unit: id, blocks: [{ text: row.text, kind: "paragraph", heading: null }] }
+          : { unit: id, blocks: [], dropped_reason: "footer" };
+      }),
+    }));
+
+    const result = await structureWithLlm({
+      filename: "boundary-whitespace.txt",
+      units: [{ location: { kind: "page", ref: "p.9" }, text: accepted + dropped }],
+      ask,
+    });
+
+    expect(calls.map((call) => idsOf(call))).toEqual([["u1"], ["u2"]]);
+    expect(result.blocks).toEqual([{ text: accepted, kind: "paragraph", location: { kind: "page", ref: "p.9" } }]);
+    expect(result.dropped_units).toEqual([{ location: "p.9", reason: "footer", text: dropped, occurrence_id: "u2" }]);
+  });
+
+  it("materializes split blocks from source ranges when the model trims and collapses whitespace", async () => {
+    const first = `${"a".repeat(11_999)} `;
+    const second = " B  C";
+    const { ask, calls } = scripted((call) => ({
+      units: idsOf(call).map((id) => {
+        const row = (call.body.units as { unit: string; text: string }[]).find((unit) => unit.unit === id)!;
+        return { unit: id, blocks: [{ text: row.text.trim().replace(/\s+/g, " "), kind: "paragraph", heading: null }] };
+      }),
+    }));
+
+    const result = await structureWithLlm({
+      filename: "materialize-ranges.txt",
+      units: [{ location: { kind: "page", ref: "p.11" }, text: first + second }],
+      ask,
+    });
+
+    expect(calls.map((call) => idsOf(call))).toEqual([["u1"], ["u2"]]);
+    expect(result.blocks.map((block) => block.text)).toEqual([first, second]);
+    expect(result.blocks.map((block) => block.text).join("")).toBe(first + second);
+  });
+
+  it("preserves whitespace gaps between multiple accepted blocks in one split piece", async () => {
+    const left = `${"L".repeat(6_000)}Alpha`;
+    const gap = "  \n\n";
+    const right = `Beta${"R".repeat(5_987)}`;
+    const firstPiece = left + gap + right;
+    const secondPiece = "tail";
+    expect(firstPiece).toHaveLength(12_000);
+    const { ask, calls } = scripted((call) => ({
+      units: idsOf(call).map((id) => {
+        const row = (call.body.units as { unit: string; text: string }[]).find((unit) => unit.unit === id)!;
+        return id === "u1"
+          ? {
+              unit: id,
+              blocks: [
+                { text: left, kind: "paragraph", heading: null },
+                { text: right, kind: "paragraph", heading: null },
+              ],
+            }
+          : { unit: id, blocks: [{ text: row.text, kind: "paragraph", heading: null }] };
+      }),
+    }));
+
+    const result = await structureWithLlm({
+      filename: "multi-block-gap.txt",
+      units: [{ location: { kind: "page", ref: "p.12" }, text: firstPiece + secondPiece }],
+      ask,
+    });
+
+    expect(calls.map((call) => idsOf(call))).toEqual([["u1"], ["u2"]]);
+    expect(result.blocks.map((block) => block.text)).toEqual([left + gap, right, secondPiece]);
+    expect(result.blocks.map((block) => block.text).join("")).toBe(firstPiece + secondPiece);
+  });
+
+  it("keeps identical split pieces as separate accepted occurrences", async () => {
+    const piece = "same".repeat(3_000);
+    const { ask, calls } = scripted((call) => ({
+      units: idsOf(call).map((id) => {
+        const row = (call.body.units as { unit: string; text: string }[]).find((unit) => unit.unit === id)!;
+        return { unit: id, blocks: [{ text: row.text, kind: "paragraph", heading: null }] };
+      }),
+    }));
+
+    const result = await structureWithLlm({
+      filename: "repeated-pieces.txt",
+      units: [{ location: { kind: "page", ref: "p.10" }, text: `${piece}${piece}tail` }],
+      ask,
+    });
+
+    expect(calls.map((call) => idsOf(call))).toEqual([["u1"], ["u2"], ["u3"]]);
+    expect(result.blocks.map((block) => block.text)).toEqual([piece, piece, "tail"]);
+  });
+
+  it("keeps a whitespace-only continuation available for an explicit drop", async () => {
+    const text = `${"a".repeat(12_000)}   `;
+    const { ask, calls } = scripted((call) => ({
+      units: idsOf(call).map((id) => {
+        const row = (call.body.units as { unit: string; text: string }[]).find((unit) => unit.unit === id)!;
+        return id === "u1"
+          ? { unit: id, blocks: [{ text: row.text, kind: "paragraph", heading: null }] }
+          : { unit: id, blocks: [], dropped_reason: "trailing whitespace" };
+      }),
+    }));
+
+    const result = await structureWithLlm({
+      filename: "whitespace.txt",
+      units: [{ location: { kind: "page", ref: "p.8" }, text }],
+      ask,
+    });
+
+    expect(calls.map((call) => idsOf(call))).toEqual([["u1"], ["u2"]]);
+    expect(result.blocks).toEqual([{ text: "a".repeat(12_000), kind: "paragraph", location: { kind: "page", ref: "p.8" } }]);
+    expect(result.dropped_units).toEqual([{ location: "p.8", reason: "trailing whitespace", text: "   ", occurrence_id: "u2" }]);
+  });
+
+  it("rejects split groups over the configured call budget before calling the model", async () => {
+    vi.stubEnv("SYNAPSE_MAX_PARSE_CALLS", "1");
+    const ask = vi.fn();
+
+    await expect(
+      structureWithLlm({
+        filename: "over-budget.txt",
+        units: [{ location: { kind: "page", ref: "p.1" }, text: "z".repeat(12_001) }],
+        ask,
+      }),
+    ).rejects.toThrow(/would take 2 model calls/);
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("counts every split piece toward the configured section limit before calling the model", async () => {
+    vi.stubEnv("SYNAPSE_MAX_PARSE_UNITS", "1");
+    const ask = vi.fn();
+
+    await expect(
+      structureWithLlm({
+        filename: "over-sections.txt",
+        units: [{ location: { kind: "page", ref: "p.1" }, text: "z".repeat(12_001) }],
+        ask,
+      }),
+    ).rejects.toThrow(/has 2 sections of text/);
+    expect(ask).not.toHaveBeenCalled();
+  });
+
   it("takes every block, kind and heading from the model and records dropped noise", async () => {
     const { ask, calls } = scripted((call) => ({ units: idsOf(call).map(good) }));
-    const { blocks, dropped } = await structureWithLlm({ filename: "deck.pptx", units, ask });
+    const { blocks, dropped, dropped_units } = await structureWithLlm({ filename: "deck.pptx", units, ask });
 
     expect(calls).toHaveLength(1);
     expect(blocks.map((block) => [block.kind, block.text])).toEqual([
@@ -65,6 +286,11 @@ describe("LLM structuring", () => {
     ]);
     expect(blocks[2]).toMatchObject({ heading: "Comparative evidence.", location: { ref: "Slide 2" } });
     expect(dropped).toEqual([{ location: "Slide 3", reason: "Confidentiality footer and page number." }]);
+    expect(dropped_units).toEqual([{
+      location: "Slide 3",
+      reason: "Confidentiality footer and page number.",
+      text: "Confidential - page 3",
+    }]);
   });
 
   it("re-asks for a unit whose block is not a verbatim span, or that was left out", async () => {
@@ -99,6 +325,89 @@ describe("LLM structuring", () => {
     await expect(structureWithLlm({ filename: "deck.pptx", units, ask })).rejects.toThrow(
       /did not return a complete parse for Slide 2/,
     );
+  });
+
+  it.each([
+    { scenario: "omits the final qualification", texts: ["Data are available.", "Adults only."] },
+    { scenario: "omits the leading sentence", texts: ["Adults only.", "Follow-up is pending."] },
+    { scenario: "omits a middle sentence", texts: ["Data are available.", "Follow-up is pending."] },
+    { scenario: "reorders sentences", texts: ["Adults only.", "Data are available.", "Follow-up is pending."] },
+    {
+      scenario: "repeats a sentence beyond its source occurrences",
+      texts: ["Data are available.", "Adults only.", "Adults only.", "Follow-up is pending."],
+    },
+  ])("re-asks only for the unit when the model $scenario", async ({ texts }) => {
+    const completeText = "Data are available. Adults only. Follow-up is pending.";
+    const { ask, calls } = scripted(() =>
+      calls.length === 1
+        ? {
+            units: [
+              good("u1"),
+              { unit: "u2", blocks: texts.map((text) => ({ text, kind: "paragraph", heading: null })) },
+              good("u3"),
+            ],
+          }
+        : {
+            units: [{
+              unit: "u2",
+              blocks: [{ text: completeText, kind: "paragraph", heading: null }],
+            }],
+          },
+    );
+    const sourceUnits = [
+      units[0]!,
+      { location: { kind: "slide" as const, ref: "Slide 2" }, text: completeText },
+      units[2]!,
+    ];
+
+    const { blocks } = await structureWithLlm({ filename: "deck.pptx", units: sourceUnits, ask });
+
+    expect(calls.map(idsOf)).toEqual([["u1", "u2", "u3"], ["u2"]]);
+    expect(blocks.filter((block) => block.location.ref === "Slide 2").map((block) => block.text)).toEqual([completeText]);
+  });
+
+  it("accepts complete verbatim splits across whitespace and within words, including actual repeated text", async () => {
+    const { ask, calls } = scripted(() => ({
+      units: [{
+        unit: "u1",
+        blocks: ["Data are avail", "able.", "Adults\tonly.", "Adults only."].map((text) => ({
+          text,
+          kind: "paragraph",
+          heading: null,
+        })),
+      }],
+    }));
+
+    const { blocks } = await structureWithLlm({
+      filename: "report.txt",
+      units: [{ location: { kind: "page", ref: "p.1" }, text: "  Data are available.\n\nAdults only.   Adults only.  " }],
+      ask,
+    });
+
+    expect(calls).toHaveLength(1);
+    expect(blocks.map((block) => block.text)).toEqual(["Data are avail", "able.", "Adults\tonly.", "Adults only."]);
+  });
+
+  it("fails before stakeholder classification when the model repeatedly returns only a prefix with a drop reason", async () => {
+    const { ask, calls } = scripted((call) =>
+      call.purpose === "parse-stakeholder"
+        ? { stakeholder_function: "market_access", rationale: "Evidence plan." }
+        : {
+            units: [{
+              unit: "u1",
+              blocks: [{ text: "Data are available.", kind: "paragraph", heading: null }],
+              dropped_reason: "Footer.",
+            }],
+          },
+    );
+
+    await expect(parseWithLlm({
+      filename: "report.txt",
+      buffer: Buffer.from("Data are available. Adults only."),
+      mime: "text/plain",
+      ask,
+    })).rejects.toThrow(/did not return a complete parse for p\.1 \(u1\)/);
+    expect(calls.map((call) => call.purpose)).toEqual(["parse-structure:1", "parse-structure:1", "parse-structure:1"]);
   });
 
   it("an emptied unit must say why it was dropped", async () => {
@@ -153,35 +462,7 @@ describe("parse routing", () => {
     else process.env.SYNAPSE_TEST_STUB_LLM = savedStub;
   });
 
-  it("never selects LlamaParse: every file type is parsed by the LLM", () => {
-    for (const [filename, mime] of [
-      ["plan.pdf", "application/pdf"],
-      ["deck.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
-      ["notes.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
-      ["notes.txt", "text/plain"],
-    ] as const) {
-      expect(resolveParsePolicy({ filename, mime }).parser).toBe("llm");
-    }
-  });
 
-  it("the accuracy parse module throws without a connected LLM", async () => {
-    const ctx = {
-      route: { connected: false, auth: "none" },
-      run: { step: async (_name: string, fn: () => unknown) => fn(), note: () => {} },
-    } as unknown as Parameters<typeof accuracyParseModule.run>[1];
-    await expect(
-      accuracyParseModule.run(
-        {
-          workspace_id: "ws",
-          source_file_id: "src",
-          filename: "plan.pdf",
-          mime: "application/pdf",
-          content_base64: Buffer.from("%PDF").toString("base64"),
-        },
-        ctx,
-      ),
-    ).rejects.toBeInstanceOf(NoRouteError);
-  });
 
   it("S1 throws without a connected LLM", async () => {
     const route = { stage: "S1", auth: "none", connected: false, reason: null } as unknown as ResolvedRoute;

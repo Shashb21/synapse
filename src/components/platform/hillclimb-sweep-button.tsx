@@ -34,13 +34,13 @@ function SweepButton({
         actor_function: "medical_affairs",
         ...(target.workspace_id ? { workspace_id: target.workspace_id } : {}),
       });
-    const json = res.json as { error?: string; champion?: string };
+    const json = res.json as { error?: string; champion?: string | null; reason?: string | null };
     setBusy(false);
     if (!res.ok) {
-      setError(json.error ?? "Sweep failed");
+      setError(json.error ?? "The prompt sweep could not finish.");
       return;
     }
-    setMessage(`Champion prompt: ${json.champion ?? "—"}`);
+    setMessage(json.champion ? `Highest diagnostic score: ${json.champion}` : json.reason ?? "No unique highest-scoring prompt.");
   }
 
   return (
@@ -50,7 +50,7 @@ function SweepButton({
         Hillclimb {stage}
       </Button>
       {message ? <span className="text-caption text-muted-foreground">{message}</span> : null}
-      {error ? <span className="text-caption text-destructive">{error}</span> : null}
+      {error ? <span role="alert" className="text-sm text-destructive">{error}</span> : null}
     </div>
   );
 }

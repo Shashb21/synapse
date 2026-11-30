@@ -5,9 +5,6 @@ import type { NextConfig } from "next";
  * for bookmarks; they land on the owner-gated page, never a customer one.
  */
 export const ADMIN_REDIRECTS: { source: string; destination: string }[] = [
-  { source: "/accuracy/control", destination: "/admin/accuracy/routing" },
-  { source: "/accuracy", destination: "/admin/accuracy" },
-  { source: "/accuracy/:path*", destination: "/admin/accuracy/:path*" },
   { source: "/control", destination: "/admin/control" },
   { source: "/control-panel", destination: "/admin/control" },
   { source: "/settings/control", destination: "/admin/control" },
@@ -34,6 +31,9 @@ export const RETIRED_PLAN_REDIRECTS: { source: string; destination: string }[] =
 const nextConfig: NextConfig = {
   serverExternalPackages: ["mammoth", "xlsx", "jszip", "docx"],
   experimental: {
+    // CI visits many cold routes on an 8 GB runner. Persist compiler data to
+    // disk and release it after each snapshot instead of waiting for pressure.
+    turbopackMemoryEviction: process.env.CI ? "full" : "auto",
     // forbidden() renders the Owner only page (403) for /admin.
     authInterrupts: true,
   },

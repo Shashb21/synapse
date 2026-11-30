@@ -1,3 +1,5 @@
+import { commitStageMutation } from "@/modules/kernel/stage-publication";
+import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
 import { gapResolutionVersion } from "@/lib/iegp/relationship-version";
 import { getRun } from "@/modules/kernel/observability";
 import { scopedWorkspaceId } from "@/modules/workspaces/context";
@@ -185,7 +187,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
   outputSchema,
   freeze: freezeFacts,
   async run(input, ctx) {
-    if (ctx.replay?.evaluation && input.apply) throw new Error("A split apply command cannot be replayed.");
+    if (ctx.replay?.evaluation && input.apply) throw new TrustedApplicationError("A split apply command cannot be replayed.");
     if (input.apply) return applySplit(input.gap_id, input.apply, ctx);
 
     requireLlm(ctx, "The partial split proposal");
@@ -266,6 +268,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
 
     /** One model answer for this gap, asked again while it is incomplete or invalid. */
     const askOne = async <T,>(args: {
+      role: "proposer" | "critic" | "reviser" | "internal_judge";
       what: string;
       system: string;
       purpose: string;
@@ -280,6 +283,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
         remedy: REMEDY,
         ask: async (_missing, attempt) => {
           const payload = await ctx.complete({
+            role: args.role,
             system: args.system,
             user: JSON.stringify({
               worked_examples: reviewerHints || undefined,
@@ -298,6 +302,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
 
     const propose = (round: number, previous?: Proposal, objection?: string) =>
       askOne({
+        role: round === 1 ? "proposer" : "reviser",
         what: "split proposal",
         system: SPLIT_PROPOSER_SYSTEM,
         purpose: "split-proposer",
@@ -350,6 +355,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
           // final revision here and the judge below only reports its ruling.
           if (round === PROPOSER_CRITIC_EXCHANGES + 1) {
             judgement = await askOne({
+              role: "internal_judge",
               what: "split judgement",
               system: SPLIT_JUDGE_SYSTEM,
               purpose: "split-judge",
@@ -374,6 +380,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
         return Promise.all(
           proposals.map(async (proposal) => {
             const review = await askOne({
+              role: "critic",
               what: "split review",
               system: SPLIT_CRITIC_SYSTEM,
               purpose: "split-critic",
@@ -409,6 +416,11 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
         }),
     }, { kinds: ["residual_split"], text: `${gap.name} ${gap.statement}` });
 
+    if (ctx.execution_policy === "single_pass") return {
+      output: { mode: outcome.mode, proposal: null, applied: false, edit_id: null },
+      agentic: outcome, summary: `Unreviewed split proposal for ${gap.id}`, evals: outcome.metrics,
+    };
+
     // Only a split the model judge accepted is shown. A rejected split is never
     // swapped for an earlier draft; the user fills the split in or runs S6 again.
     const accepted = outcome.judged.find((item) => item.verdict === "accept");
@@ -418,6 +430,7 @@ export const partialSplitModule: SynapseModule<SplitInput, SplitOutput> = {
       : null;
 
     return {
+      agentic: outcome,
       output: { mode: outcome.mode, proposal, applied: false, edit_id: null },
       summary: proposal
         ? `Proposed a split for ${gap.id}`
@@ -435,7 +448,7 @@ async function applySplit(
   apply: NonNullable<SplitInput["apply"]>,
   ctx: ModuleContext,
 ): Promise<{ output: SplitOutput; summary: string }> {
-  const edit = await decidePartialSplit({ gap_id: gapId, apply, originating_run_id: apply.originating_run_id, decision: "accept", actor: ctx.actor, workspace_id: ctx.workspace_id });
+  const edit = await decidePartialSplit({ gap_id: gapId, apply, originating_run_id: apply.originating_run_id, decision: "accept", actor: ctx.actor, workspace_id: ctx.workspace_id }, ctx);
   return {
     output: {
       mode: isTestStub() ? "deterministic" : "llm",
@@ -460,7 +473,7 @@ export async function decidePartialSplit(args: {
   rationale?: string;
   actor: Actor;
   workspace_id?: string;
-}): Promise<{ edit_id: string }> {
+}, ctx?: ModuleContext): Promise<{ edit_id: string }> {
   const workspace_id = args.workspace_id ?? (await scopedWorkspaceId()) ?? "default";
   let original: Proposal | null = null;
   if (args.originating_run_id) {
@@ -468,16 +481,16 @@ export async function decidePartialSplit(args: {
     const output = outputSchema.safeParse(run?.output);
     const input = inputSchema.safeParse(run?.input);
     if (!run || run.workspace_id !== workspace_id || run.stage !== "S6" || run.status !== "ok" || run.module_id !== partialSplitModule.manifest.id || run.module_version !== partialSplitModule.manifest.version || !output.success || output.data.mode !== "llm" || output.data.applied || !output.data.proposal || output.data.proposal.parent_gap_id !== args.gap_id || !input.success || input.data.gap_id !== args.gap_id || input.data.apply) {
-      throw new Error("The originating S6 proposal is unavailable or does not belong to this gap and workspace. Request a new proposal.");
+      throw new TrustedApplicationError("The originating S6 proposal is unavailable or does not belong to this gap and workspace. Request a new proposal.");
     }
     original = output.data.proposal;
   }
-  if (args.decision === "reject" && !original) throw new Error("Rejecting an AI split requires its original proposal run.");
+  if (args.decision === "reject" && !original) throw new TrustedApplicationError("Rejecting an AI split requires its original proposal run.");
   const state = await loadState();
   const gap = state.gaps.find(row => row.id === args.gap_id);
   if (!gap) throw new Error(`Unknown gap ${args.gap_id}`);
   const apply = args.apply;
-  if (args.decision === "accept" && !apply) throw new Error("A split decision requires the reviewed fields.");
+  if (args.decision === "accept" && !apply) throw new TrustedApplicationError("A split decision requires the reviewed fields.");
   const final = apply ? {
     addressed_name: apply.addressed_name.trim(),
     addressed_statement: apply.addressed_statement?.trim() || apply.addressed_name.trim(),
@@ -496,25 +509,29 @@ export async function decidePartialSplit(args: {
   } : null;
   const edited = original && JSON.stringify(proposedFields) !== JSON.stringify(final);
   const suppliedRationale = (args.rationale ?? apply?.rationale ?? "").trim();
-  if (original && (edited || args.decision === "reject") && suppliedRationale.length < 3) throw new Error("Give a short reason for editing or rejecting the proposed split.");
+  if (original && (edited || args.decision === "reject") && suppliedRationale.length < 3) throw new TrustedApplicationError("Give a short reason for editing or rejecting the proposed split.");
   const rationale = requireRationale(suppliedRationale);
-  if (args.decision === "accept" && apply) {
-    await splitPartialGap({
-      parent_gap_id: gap.id,
-      expected_resolution: apply.expected_resolution,
-      ...(original ? { expected_proposal_resolution: original.expected_resolution ?? "" } : {}),
-      addressed_name: apply.addressed_name,
-      addressed_statement: apply.addressed_statement,
-      open_name: apply.open_name,
-      open_statement: apply.open_statement,
-      tactic_ids: apply.addressed_tactic_ids,
-      open_tactic_ids: apply.open_tactic_ids,
-      actor_name: args.actor.name,
-      actor_function: args.actor.function,
-      note: rationale,
-    });
-  }
-  const edit = await recordEdit({ workspace_id, stage: "S6", entity_type: "gap", entity_id: gap.id, field: "split", action: args.decision === "reject" ? "reject" : "split", before: original ? JSON.stringify(original) : gap.statement, after: args.decision === "reject" ? null : JSON.stringify(final), rationale, actor: args.actor });
+  const edit = await commitStageMutation(ctx, async (markWritten) => {
+    if (args.decision === "accept" && apply) {
+      await splitPartialGap({
+        parent_gap_id: gap.id,
+        expected_resolution: apply.expected_resolution,
+        ...(original ? { expected_proposal_resolution: original.expected_resolution ?? "" } : {}),
+        addressed_name: apply.addressed_name,
+        addressed_statement: apply.addressed_statement,
+        open_name: apply.open_name,
+        open_statement: apply.open_statement,
+        tactic_ids: apply.addressed_tactic_ids,
+        open_tactic_ids: apply.open_tactic_ids,
+        actor_name: args.actor.name,
+        actor_function: args.actor.function,
+        note: rationale,
+      });
+    }
+    const saved = await recordEdit({ workspace_id, stage: "S6", entity_type: "gap", entity_id: gap.id, field: "split", action: args.decision === "reject" ? "reject" : "split", before: original ? JSON.stringify(original) : gap.statement, after: args.decision === "reject" ? null : JSON.stringify(final), rationale, actor: args.actor });
+    markWritten();
+    return saved;
+  });
   if (original) await captureResidualDecision({ workspace_id, run_id: args.originating_run_id, capture_key: edit.id, actor: args.actor, parent_gap_id: gap.id, proposed: original, final: args.decision === "reject" ? null : final, decision: args.decision === "reject" ? "reject" : edited ? "edit" : "accept", rationale });
   return { edit_id: edit.id };
 }
@@ -554,6 +571,6 @@ registerModule(partialSplitModule);
 
 /** Freeze the source facts this stage consumes, before any proposal or human decision. */
 async function freezeFacts(input: z.infer<typeof inputSchema>) {
-  if (input.apply) throw new Error("A split apply command cannot be replayed.");
+  if (input.apply) throw new TrustedApplicationError("A split apply command cannot be replayed.");
   return { state: await loadState() };
 }

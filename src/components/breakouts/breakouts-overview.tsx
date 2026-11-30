@@ -35,7 +35,7 @@ export type ThemePreview = {
 };
 
 const FIELD = "h-8 w-full rounded-lg border border-input bg-card px-2.5 text-callout text-foreground";
-const LABEL = "grid gap-1 text-caption font-semibold text-muted-foreground";
+const LABEL = "grid gap-1 text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground";
 
 async function post(body: Record<string, unknown>): Promise<string | null> {
   const res = await postJson("/api/iegp", body);
@@ -152,7 +152,7 @@ function NewGroupDialog({ gaps, themes }: { gaps: BreakoutGapRow[]; themes: Them
             ) : null}
           </div>
           {error ? (
-            <p role="alert" className="text-callout text-destructive">
+            <p role="alert" className="text-sm text-destructive">
               {error}
             </p>
           ) : null}
@@ -228,7 +228,7 @@ function GroupByThemeDialog({ themes }: { themes: ThemePreview[] }) {
             Only gaps not in a group yet
           </label>
           <div>
-            <p className="mb-1 text-caption font-semibold text-muted-foreground">
+            <p className="mb-1 text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">
               Groups to create ({preview.length})
             </p>
             {preview.length === 0 ? (
@@ -248,7 +248,7 @@ function GroupByThemeDialog({ themes }: { themes: ThemePreview[] }) {
             )}
           </div>
           {error ? (
-            <p role="alert" className="text-callout text-destructive">
+            <p role="alert" className="text-sm text-destructive">
               {error}
             </p>
           ) : null}
@@ -379,7 +379,7 @@ export function BreakoutsOverview({
                     <h2 className="truncate text-body font-semibold text-foreground">{group.name}</h2>
                     {group.note ? <p className="text-caption leading-4 text-muted-foreground">{group.note}</p> : null}
                   </div>
-                  <span className="rounded-full bg-primary/10 px-2 py-px text-caption font-medium text-primary">
+                  <span className="rounded-full bg-primary/10 px-2 py-px text-caption font-medium text-indigo-800 dark:text-indigo-300">
                     {members.length} gap{members.length === 1 ? "" : "s"}
                   </span>
                 </div>
@@ -429,7 +429,7 @@ export function BreakoutsOverview({
       )}
 
       <section aria-labelledby="unassigned-gaps" className="rounded-lg border border-border bg-card p-4">
-        <h2 id="unassigned-gaps" className="text-caption font-semibold text-muted-foreground">
+        <h2 id="unassigned-gaps" className="text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">
           Not in a group yet ({unassigned.length})
         </h2>
         {unassigned.length === 0 ? (

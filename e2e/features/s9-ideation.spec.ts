@@ -11,7 +11,7 @@ import {
   planActionExpectingError,
   planState,
   runStage,
-  seedMapped,
+  seedPrioritizable,
   validateBandHigh,
 } from "../support/synapse";
 
@@ -44,7 +44,7 @@ test.describe("S9 tactics ideation", () => {
   let lowGap: { gap_id: string; name: string } | null = null;
 
   test.beforeAll(async ({ request }) => {
-    await seedMapped(request);
+    await seedPrioritizable(request);
     await runStage(request, "S8");
     const gap = await firstOpenGap(request);
     await validateBandHigh(request, gap.gap_id, "Blocks the EU5 submission, so it is High");
@@ -156,20 +156,22 @@ test.describe("S9 tactics ideation", () => {
     await page.goto("/ideation");
     const card = page.locator("article").filter({ has: page.getByRole("heading", { name: proposal.name, exact: true }) }).last();
     await expect(card).toContainText("New tactic");
-    await expect(card).toContainText("Comparison: Test stub: no model comparison.");
+    await expect(card).toContainText("Relevant alternatives");
+    await expect(card).toContainText("Test stub: relevant existing output must be reviewed before commissioning additional work.");
     await card.getByRole("button", { name: `Edit ${proposal.name}`, exact: true }).click();
     const dialog = page.getByRole("dialog");
     const comparison = "A new registry adds unavailable outcomes; recruitment is feasible but costs more than secondary analysis.";
-    await dialog.getByRole("textbox", { name: "Comparison of expansion and new tactic (required)", exact: true }).fill(comparison);
+    await dialog.getByRole("textbox", { name: /^Relevant alternatives \(optional\)/ }).fill(comparison);
     await dialog.getByLabel(/rationale.*required/i).last().fill("Clarified the alternative and feasibility");
     const saveResponse = page.waitForResponse(response => response.url().endsWith("/api/plan") && response.request().method() === "POST");
     await dialog.getByRole("button", { name: "Save edit", exact: true }).click();
     const saved = await saveResponse;
     expect(saved.ok(), await saved.text()).toBe(true);
     await expect(dialog).toBeHidden({ timeout: 30_000 });
-    await expect(card).toContainText(`Comparison: ${comparison}`);
+    await expect(card).toContainText(`Relevant alternatives`);
+    await expect(card).toContainText(comparison);
     await page.reload();
-    await expect(card).toContainText(`Comparison: ${comparison}`);
+    await expect(card).toContainText(comparison);
   });
 
   test("a rejection is recorded with its reason and creates no tactic", async ({ request }) => {
@@ -197,16 +199,15 @@ test.describe("S9 tactics ideation", () => {
     expect(response.ok(), await response.text()).toBeTruthy();
     const body = (await response.json()) as {
       cases: number;
-      passed: boolean;
+      passed: boolean | null;
       metrics: { name: string; value: number; detail?: string }[];
     };
     expect(body.cases).toBe(1);
     const names = body.metrics.map((metric) => metric.name);
     expect(names).toContain("gaps_covered");
     expect(names).toContain("designs_runnable");
-    // Every proposal must be runnable; an empty proposal set is scored without a
-    // target rather than as a regression.
-    expect(body.passed, JSON.stringify(body.metrics)).toBeTruthy();
+    // Synthetic format diagnostics have no model-quality verdict.
+    expect(body.passed, JSON.stringify(body.metrics)).toBeNull();
   });
   test("edits, rejects, restores and accepts an expansion without duplicating its parent", async ({page,request}) => {
     test.setTimeout(90_000);

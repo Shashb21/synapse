@@ -201,7 +201,7 @@ export function AddGapsDialog({
             </ul>
           </div>
         )}
-        {error ? <p role="alert" className="text-callout text-destructive">{error}</p> : null}
+        {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
         <DialogFooter>
           <Button disabled={pending || selected.length === 0} onClick={() => void onSubmit()}>
             {pending ? "Adding…" : `Add ${selected.length || ""} gap${selected.length === 1 ? "" : "s"}`.replace("  ", " ")}
@@ -249,7 +249,7 @@ export function EditGroupDialog({ groupId, name, note }: { groupId: string; name
             What it covers
             <input value={nextNote} onChange={(event) => setNextNote(event.target.value)} className={FIELD} />
           </label>
-          {error ? <p role="alert" className="text-callout text-destructive">{error}</p> : null}
+          {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
         </div>
         <DialogFooter>
           <Button
@@ -334,7 +334,7 @@ function RoomGapCard({
         <span className="text-body text-muted-foreground">{DOMAIN_LABELS[card.domain]}</span>
       </div>
       <GapStatusDisagreement computedStatus={card.computed_status} override={card.status_override} />
-      <h3 className="mt-2 text-headline font-semibold leading-6 text-foreground">
+      <h3 className="mt-2 text-[15px] font-semibold leading-6 text-foreground">
         <span className="mr-1 font-mono text-caption font-normal text-primary">{card.gap_id}</span>
         {card.gap_name}
       </h3>

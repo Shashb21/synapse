@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { recordDecisionExample, type DecisionExampleDraft, type DecisionOutcome } from "@/modules/kernel/decision-examples";
 import type { GapSuggestion, TacticSuggestion } from "./types";
 
@@ -61,6 +62,8 @@ export function captureGapSuggestionDecision(args: Origin & {
       subject_id: suggestion.id,
       ai_input: {
         existing_gap: args.gap,
+        source_id: suggestion.source_id,
+        source_quote: suggestion.source_quote,
         candidate: { name: suggestion.name, statement: suggestion.statement },
       },
       ai_output: {
@@ -82,11 +85,11 @@ export function captureGapSuggestionDecision(args: Origin & {
 
 /** Accept, edit-and-accept or reject on an S9 idea the model wrote. */
 export function captureProposalDecision(args: Origin & {
-  proposal: { id: string; slot_id?: string | null; name: string; type: string; evidence_question: string; rationale: string; design?: unknown; proposal_kind?: "new" | "expansion"; target_tactic_id?: string | null; expansion_scope?: unknown; comparative_rationale?: string };
+  proposal: { id: string; slot_id?: string | null; name: string; type: string; evidence_question: string; rationale: string; design?: unknown; recommendation?: unknown; supporting_context_basis?: string; proposal_kind?: "new" | "expansion" | "reuse"; target_tactic_id?: string | null; expansion_scope?: unknown; comparative_rationale?: string };
   gap: GapText | null;
   decision: "accept" | "reject";
   /** The idea as accepted, when the person changed it first. */
-  final?: { name: string; type: string; evidence_question: string; rationale: string; design?: unknown; proposal_kind?: "new" | "expansion"; target_tactic_id?: string | null; expansion_scope?: unknown; comparative_rationale?: string } | null;
+  final?: { name: string; type: string; evidence_question: string; rationale: string; design?: unknown; recommendation?: unknown; supporting_context_basis?: string; proposal_kind?: "new" | "expansion" | "reuse"; target_tactic_id?: string | null; expansion_scope?: unknown; comparative_rationale?: string } | null;
   rationale: string;
   workspace_id?: string;
 }) {
@@ -94,10 +97,13 @@ export function captureProposalDecision(args: Origin & {
     const { proposal } = args;
     const edited =
       !!args.final &&
-      (!same(args.final.name, proposal.name) ||
+      ((args.final.proposal_kind ?? "new") !== (proposal.proposal_kind ?? "new") ||
+        (args.final.target_tactic_id ?? null) !== (proposal.target_tactic_id ?? null) ||
+        !same(args.final.name, proposal.name) ||
         !same(args.final.type, proposal.type) ||
         !same(args.final.evidence_question, proposal.evidence_question) ||
         !same(args.final.rationale, proposal.rationale) ||
+        !isDeepStrictEqual(args.final.recommendation ?? null, proposal.recommendation ?? null) ||
         JSON.stringify(args.final.design ?? null) !== JSON.stringify(proposal.design ?? null) ||
         JSON.stringify(args.final.expansion_scope ?? null) !== JSON.stringify(proposal.expansion_scope ?? null) ||
         args.final.comparative_rationale !== proposal.comparative_rationale);
@@ -111,7 +117,9 @@ export function captureProposalDecision(args: Origin & {
       ai_output: {
         proposal_kind: proposal.proposal_kind ?? "new",
         ...(proposal.comparative_rationale !== undefined ? { comparative_rationale: proposal.comparative_rationale } : {}),
-        ...(proposal.proposal_kind === "expansion" ? { target_tactic_id: proposal.target_tactic_id, expansion_scope: proposal.expansion_scope } : {}),
+        ...(proposal.proposal_kind !== undefined && proposal.proposal_kind !== "new" ? { target_tactic_id: proposal.target_tactic_id, expansion_scope: proposal.expansion_scope } : {}),
+        recommendation: proposal.recommendation,
+        supporting_context_basis: proposal.supporting_context_basis,
         name: proposal.name,
         type: proposal.type,
         evidence_question: proposal.evidence_question,
@@ -158,6 +166,7 @@ export function captureMappingRowDecision(args: Origin & {
 /** A person validating a priority band the S8 model had suggested. */
 export function captureBandDecision(args: Origin & {
   gap: GapText & { id: string };
+  priority_review_hash?: string | null;
   suggested_band: string;
   suggested_rationale?: string | null;
   band: string;
@@ -171,6 +180,7 @@ export function captureBandDecision(args: Origin & {
       workspace_id: args.workspace_id,
       stage: "S8",
       kind: "s8_band",
+      priority_review_hash: args.priority_review_hash,
       subject_id: args.gap.id,
       ai_input: { gap: { name: args.gap.name, statement: args.gap.statement } },
       ai_output: { band: args.suggested_band, rationale: args.suggested_rationale ?? null },

@@ -1,4 +1,8 @@
+import { assertEvaluationRoute, inEvaluationIsolation } from "./evaluation-isolation";
+import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
 import { sql } from "drizzle-orm";
+import { selectCredentialRoute, stageHasRoute } from "./credential-route";
+export { stageHasRoute } from "./credential-route";
 import { ensurePlatformSchema, sharedDb } from "./db";
 import { AI_OFF_MESSAGE, aiEnabled } from "./ai-switch";
 import * as t from "./schema";
@@ -6,13 +10,15 @@ import { nowIso } from "./ids";
 import { STAGES, STAGE_IDS, type JsonCompletion, type ResolvedRoute, type RunHandle, type StageId } from "./contracts";
 import { extractJsonObject } from "@/lib/llm/anthropic";
 import { tracedCompletion } from "./llm-calls";
-import { replaysDemo } from "@/lib/demo/mode";
+import { allowsDemoExecution, type DemoExecution } from "@/lib/demo/mode";
+import { DemoReplayMissError } from "@/lib/demo/replay";
 import { DEMO_REPLAY_PROVIDER, isDemoReplayProvider } from "@/lib/demo/replay-provider";
-import { missingKeyReason, providerApiKey, providerConfigured } from "@/modules/llm/api-keys";
+import { approvedProviderFallbacks, missingKeyReason, providerApiKey, providerConfigured } from "@/modules/llm/api-keys";
 import {
   DEFAULT_ROUTE_FALLBACKS,
   DEFAULT_ROUTE_PROVIDER,
   NoRouteError,
+  PROVIDERS,
   findProvider,
   providerServes,
   servedModel,
@@ -51,11 +57,6 @@ export const ROUTE_LIMITS = {
   max_tokens: { min: 1, max: 200_000 },
 } as const;
 
-/** Only stages that call a model have a route; mechanical and human stages do not. */
-export function stageHasRoute(stage: StageId): boolean {
-  return STAGES[stage].kind === "agentic";
-}
-
 /**
  * A route parameter from a request body. Blank (missing, null or "") means
  * "keep the current value"; anything else must be a number inside the bounds.
@@ -67,10 +68,10 @@ export function parseRouteParam(value: unknown, field: keyof typeof ROUTE_LIMITS
   const { min, max } = ROUTE_LIMITS[field];
   if (field === "max_tokens") {
     if (!Number.isInteger(number) || number < min || number > max) {
-      throw new Error(`Max tokens must be a whole number from ${min} to ${max.toLocaleString("en-US")}.`);
+      throw new TrustedApplicationError("Max tokens must be a whole number from 1 to 200,000.");
     }
   } else if (!Number.isFinite(number) || number < min || number > max) {
-    throw new Error(`Temperature must be a number from ${min} to ${max}.`);
+    throw new TrustedApplicationError("Temperature must be a number from 0 to 2.");
   }
   return number;
 }
@@ -78,19 +79,20 @@ export function parseRouteParam(value: unknown, field: keyof typeof ROUTE_LIMITS
 /**
  * A route's fallbacks from a request body: a comma-separated string or an
  * array. Blank means "no fallbacks". Unknown providers and the stage's own
- * provider are refused; repeats are dropped.
+ * provider are refused, as are repeated entries.
  */
 export function parseFallbacks(value: unknown, provider_id: string): string[] | undefined {
   if (value === undefined || value === null) return undefined;
   let ids: string[];
   if (typeof value === "string") ids = value.split(",");
   else if (Array.isArray(value) && value.every((id) => typeof id === "string")) ids = value;
-  else throw new Error("Fallbacks must be a comma-separated list of provider ids.");
+  else throw new TrustedApplicationError("Fallbacks must be a comma-separated list of provider ids.");
   const out: string[] = [];
   for (const id of ids.map((candidate) => candidate.trim()).filter(Boolean)) {
-    if (!findProvider(id)) throw new Error(`Unknown fallback provider ${id}`);
-    if (id === provider_id) throw new Error(`${id} is this stage's provider, so it cannot also be its fallback.`);
-    if (!out.includes(id)) out.push(id);
+    if (!findProvider(id)) throw new TrustedApplicationError("Choose an available fallback provider from the provider list.");
+    if (id === provider_id) throw new TrustedApplicationError("The primary provider cannot also be its fallback. Choose a different provider.");
+    if (out.includes(id)) throw new TrustedApplicationError("Duplicate fallback provider. Remove the repeated entry.");
+    out.push(id);
   }
   return out;
 }
@@ -107,25 +109,65 @@ function defaultConfig(stage: StageId): RouteConfig {
   };
 }
 
-export async function routeConfigs(): Promise<RouteConfig[]> {
+/**
+ * Read stage routes, retaining historical runtime normalization by default.
+ *
+ * Parameters
+ * ----------
+ * options : { preserveStored?: boolean }
+ *   Preserve stale provider/model/backup values for explicit owner correction.
+ *
+ * Returns
+ * -------
+ * Promise<RouteConfig[]>
+ *   Stored routes, or the locked defaults for stages without saved rows.
+ *
+ * Raises
+ * ------
+ * Error
+ *   If the platform schema or saved routes cannot be read.
+ */
+export async function routeConfigs(options: { preserveStored?: boolean } = {}): Promise<RouteConfig[]> {
   await ensurePlatformSchema();
   const rows = await sharedDb().select().from(t.routingConfig);
   return STAGE_IDS.map((stage) => {
     const row = rows.find((candidate) => candidate.stage === stage);
     if (!row) return defaultConfig(stage);
-    const provider_id = row.provider_id === LEGACY_OFFLINE_PROVIDER ? DEFAULT_PROVIDER_ID : row.provider_id;
-    const provider = findProvider(provider_id);
-    return {
+    const config: RouteConfig = {
       stage,
-      provider_id,
-      // A model the provider no longer lists reads as its default (KAN-65).
-      model: provider ? servedModel(provider, row.model) : row.model,
+      provider_id: row.provider_id,
+      model: row.model,
       params: row.params as RouteConfig["params"],
-      fallbacks: scrubFallbacks((row.fallbacks as string[]) ?? DEFAULT_FALLBACKS),
+      fallbacks: (row.fallbacks as string[]) ?? (options.preserveStored ? [] : DEFAULT_FALLBACKS),
       updated_by: row.updated_by,
       updated_at: row.updated_at,
     };
+    return options.preserveStored ? config : normalizeRouteConfig(config);
   });
+}
+
+/**
+ * Interpret a confirmed saved snapshot using the runtime's existing legacy policy.
+ *
+ * Parameters
+ * ----------
+ * config : RouteConfig
+ *   Saved values to interpret without changing the owner's editable snapshot.
+ *
+ * Returns
+ * -------
+ * RouteConfig
+ *   A new configuration with legacy providers, stale models and backups normalized.
+ */
+export function normalizeRouteConfig(config: RouteConfig): RouteConfig {
+  const provider_id = config.provider_id === LEGACY_OFFLINE_PROVIDER ? DEFAULT_PROVIDER_ID : config.provider_id;
+  const provider = findProvider(provider_id);
+  return {
+    ...config,
+    provider_id,
+    model: provider ? servedModel(provider, config.model) : config.model,
+    fallbacks: scrubFallbacks(config.fallbacks),
+  };
 }
 
 export async function routeConfig(stage: StageId): Promise<RouteConfig> {
@@ -148,7 +190,7 @@ type RouteInput = {
 /** One stage's route. Mechanical and human stages have none, so they are refused. */
 export async function setRouteConfig(args: RouteInput): Promise<RouteConfig> {
   if (!stageHasRoute(args.stage)) {
-    throw new Error(`${args.stage} does not call a model, so it has no route to set.`);
+    throw new TrustedApplicationError("This task does not call a model, so it has no AI route to set. Choose a task that uses AI.");
   }
   return writeRouteConfig(args);
 }
@@ -156,12 +198,12 @@ export async function setRouteConfig(args: RouteInput): Promise<RouteConfig> {
 async function writeRouteConfig(args: RouteInput): Promise<RouteConfig> {
   await ensurePlatformSchema();
   if (args.provider_id === LEGACY_OFFLINE_PROVIDER) {
-    throw new Error("Deterministic / no-LLM routing was removed. Pick a cloud provider.");
+    throw new TrustedApplicationError("Choose an available cloud provider from the provider list.");
   }
   const provider = findProvider(args.provider_id);
-  if (!provider) throw new Error(`Unknown provider ${args.provider_id}`);
+  if (!provider) throw new TrustedApplicationError("Choose an available provider from the provider list.");
   if (args.model && !providerServes(provider, args.model)) {
-    throw new Error(`${provider.label} does not serve ${args.model}`);
+    throw new TrustedApplicationError("Choose a model listed for the selected provider.");
   }
   if (args.temperature !== undefined) parseRouteParam(args.temperature, "temperature");
   if (args.max_tokens !== undefined) parseRouteParam(args.max_tokens, "max_tokens");
@@ -191,53 +233,48 @@ const KEY_PROMPT =
   "Set the provider's API key in the server environment (.env.local or your host's settings), then retry.";
 
 /**
- * Turns the control-panel configuration into the route a run will actually use.
- * Every resolved route is an LLM whose API key is set; there is no offline fallback.
+ * Resolve the configured live route or the explicitly authorized Velmara replay.
  */
-export async function resolveRoute(stage: StageId, frozenConfig?: RouteConfig): Promise<ResolvedRoute> {
+export async function resolveRoute(stage: StageId, frozenConfig?: RouteConfig, demo?: DemoExecution): Promise<ResolvedRoute> {
+  if (demo && !(await allowsDemoExecution(demo, demo.workspace_id))) throw new DemoReplayMissError();
   const config = frozenConfig ?? await routeConfig(stage);
-  // A client-demo workspace answers from the recorded run, whatever the routing says (KAN-138).
-  if (await replaysDemo()) {
+  if (demo?.mode === "replay") {
     return {
       stage,
       provider_id: DEMO_REPLAY_PROVIDER.id,
       provider_label: DEMO_REPLAY_PROVIDER.label,
       model: DEMO_REPLAY_PROVIDER.default_model,
-      auth: "api_key",
+      auth: "none",
       connected: true,
       params: config.params,
       fallbacks: [],
       degraded: false,
       reason: null,
+      demo,
     };
   }
-  const candidates = scrubFallbacks([config.provider_id, ...config.fallbacks]);
-  const reasons: string[] = [];
-  for (const [index, id] of candidates.entries()) {
+  const { selected, rejected } = selectCredentialRoute(config, PROVIDERS.map(provider => ({
+    ...provider, approved_fallbacks: approvedProviderFallbacks(provider.id), status: providerConfigured(provider) ? "configured" : "missing",
+  })));
+  const reasons = rejected.map(({ id, reason }) => {
     const provider = findProvider(id);
-    if (!provider) {
-      reasons.push(`${id}: unknown provider`);
-      continue;
-    }
-    if (provider.auth === "none") {
-      reasons.push(`${provider.label}: not an LLM provider`);
-      continue;
-    }
-    if (!providerConfigured(provider)) {
-      reasons.push(missingKeyReason(provider));
-      continue;
-    }
+    if (reason === "unknown") return `${id}: unknown provider`;
+    if (reason === "not_llm") return `${provider!.label}: not an LLM provider`;
+    return missingKeyReason(provider!);
+  });
+  if (selected) {
     return {
       stage,
-      provider_id: provider.id,
-      provider_label: provider.label,
-      model: index === 0 ? config.model : provider.default_model,
+      provider_id: selected.provider.id,
+      provider_label: selected.provider.label,
+      model: selected.model,
       auth: "api_key",
       connected: true,
       params: config.params,
       fallbacks: config.fallbacks,
-      degraded: index > 0,
+      degraded: selected.fallback,
       reason: reasons.length ? reasons.join("; ") : null,
+      ...(demo ? { demo } : {}),
     };
   }
   throw new NoRouteError(
@@ -255,7 +292,7 @@ export async function setDefaultProvider(args: {
   model?: string;
 }): Promise<RouteConfig[]> {
   const provider = findProvider(args.provider_id);
-  if (!provider) throw new Error(`Unknown provider ${args.provider_id}`);
+  if (!provider) throw new TrustedApplicationError("Choose an available provider from the provider list.");
   const chain = [DEFAULT_ROUTE_PROVIDER, ...DEFAULT_ROUTE_FALLBACKS];
   const fallbacks = chain.filter((id) => id !== args.provider_id);
   const out: RouteConfig[] = [];
@@ -274,46 +311,65 @@ export async function setDefaultProvider(args: {
   return out;
 }
 
-/** True when a stage may prompt a model on this route. */
+/** True when a stage may request a completion on this route. */
 export function canPrompt(route: ResolvedRoute): boolean {
-  return route.auth === "api_key" && route.connected;
+  return route.connected && (isDemoReplayProvider(route.provider_id) ? route.demo?.mode === "replay" : route.auth === "api_key");
 }
 
 /** Builds the JSON completion the module receives, bound to route + run trace. */
-export function completionFor(route: ResolvedRoute, run: RunHandle): JsonCompletion {
-  return async ({ system, user, purpose, maxTokens }) => {
+export type RawCompletionCall = { request: import("@/modules/llm/provider").LlmRequest; purpose: string; attempt: number; role?: import("./contracts").CompletionRole };
+export type RawCompletionExecutor = (call: RawCompletionCall) => Promise<string>;
+
+type CompletionOptions = {
+  completeRaw?: RawCompletionExecutor;
+  beforeSend?: () => Promise<void>;
+  beforeRequest?: () => Promise<void>;
+  onReceipt?: (receipt: { attempt: number; id: string | null }) => void;
+};
+
+export function completionFor(route: ResolvedRoute, run: RunHandle, options?: CompletionOptions): JsonCompletion {
+  return async ({ system, user, purpose, maxTokens, role, requestBudget }) => {
+    if (inEvaluationIsolation()) assertEvaluationRoute(route);
+    const replay = isDemoReplayProvider(route.provider_id);
+    if (replay && (route.demo?.mode !== "replay" || options?.completeRaw)) throw new DemoReplayMissError();
     if (!canPrompt(route)) {
       throw new NoRouteError(`${route.provider_label} cannot serve ${purpose}. ${KEY_PROMPT}`);
     }
-    const replay = isDemoReplayProvider(route.provider_id);
     const provider = replay ? DEMO_REPLAY_PROVIDER : findProvider(route.provider_id)!;
     // Read at call time and handed straight to the provider; never logged or traced.
-    const api_key = replay ? DEMO_REPLAY_PROVIDER.id : providerApiKey(route.provider_id);
-    if (!api_key) throw new NoRouteError(`${missingKeyReason(provider)}. ${KEY_PROMPT}`);
+    const api_key = options?.completeRaw || replay ? "" : providerApiKey(route.provider_id);
+    if (!options?.completeRaw && !replay && !api_key) throw new NoRouteError(`${missingKeyReason(provider)}. ${KEY_PROMPT}`);
     let invalid: string | null = null;
     for (let attempt = 1; attempt <= JSON_REPLY_ATTEMPTS; attempt += 1) {
       // Every call is kept whole in llm_calls; the trace step names it (KAN-91).
-      const { text } = await tracedCompletion({
-        provider,
-        request: {
+      const request = {
           // A reply that wasn't valid JSON is asked for again, saying why (KAN-66).
           system: invalid ? `${system}\n\n${invalidJsonNote(invalid)}` : system,
           user,
           model: route.model,
           temperature: route.params.temperature,
           max_tokens: maxTokens ?? route.params.max_tokens,
-        },
-        api_key,
-        run,
-        step: `llm:${purpose}`,
-        detail: `${route.provider_label} · ${route.model}`,
-        purpose,
-        attempt,
-        stage: route.stage,
-        workspace_id: run.workspace_id ?? null,
-      });
+        };
+      const reply = options?.completeRaw
+        ? { text: await options.completeRaw({ request, purpose, attempt, role }), llm_call_id: null }
+        : await tracedCompletion({
+            provider, request,
+            requestBudget,
+            beforeSend: options?.beforeSend,
+            beforeRequest: options?.beforeRequest,
+            api_key: api_key!,
+            run,
+            step: `llm:${purpose}`,
+            detail: `${route.provider_label} · ${route.model}`,
+            purpose,
+            attempt,
+            stage: route.stage,
+            workspace_id: run.workspace_id ?? null,
+            demo: route.demo,
+          });
+      options?.onReceipt?.({ attempt, id: reply.llm_call_id });
       try {
-        return extractJsonObject(text);
+        return extractJsonObject(reply.text);
       } catch (error) {
         invalid = error instanceof Error ? error.message : String(error);
         run.note(`llm:${purpose}:invalid-json`, { attempt, error: invalid });

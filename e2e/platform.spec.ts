@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { fillNameIfAsked, freshWorkspace } from "./support/session";
-import { iegpAction, resolveFinalPlanGaps } from "./support/synapse";
+import { firstOpenGap, iegpAction, preparePrioritizationInventory, resolveFinalPlanGaps, seedTimelineStudy, selectedWorkspaceId } from "./support/synapse";
 
 const ACTOR = { actor_name: "E2E Platform", actor_function: "medical_affairs" };
 
@@ -23,7 +23,7 @@ test.describe("platform surfaces", () => {
     seed: async (request) => {
       const res = await request.post("/api/iegp", {
         headers: { "content-type": "application/json" },
-        data: JSON.stringify({ action: "load_demo", scope: "setup", ...ACTOR }),
+        data: JSON.stringify({ action: "load_demo", scope: "setup", ...ACTOR, expected_workspace_id: await selectedWorkspaceId(request) }),
       });
       if (!res.ok()) throw new Error(`reset failed: ${res.status()}`);
     },
@@ -48,7 +48,7 @@ test.describe("platform surfaces", () => {
     ]) {
       await expect(page.getByRole("heading", { name: heading, exact: true })).toBeVisible();
     }
-    await expect(page.getByText("s2-gap-extract.pcj v1.0.0")).toBeVisible();
+    await expect(page.getByText("s2-gap-extract.pcj v1.1.0")).toBeVisible();
     await expect(page.getByRole("button", { name: /upload and parse/i })).toBeVisible();
   });
 
@@ -103,12 +103,17 @@ test.describe("platform surfaces", () => {
     // Nothing on the panel accepts a pasted credential.
     await expect(page.getByRole("textbox", { name: /api key|secret|credential/i })).toHaveCount(0);
     await expect(page.getByPlaceholder(/api key|secret|sk-/i)).toHaveCount(0);
-    await expect(page.getByRole("heading", { name: /S2 · Evidence gap extraction/ })).toBeVisible();
+    const extractionHeading = page.getByRole("heading", { name: "Evidence gap extraction", exact: true });
+    await expect(extractionHeading).toBeVisible();
+    await expect(page.getByRole("article").filter({ has: extractionHeading }).getByText("S2", { exact: true })).toBeVisible();
   });
 
   test("saving the IEGP as final versions it and repaints in place", async ({ page }) => {
     await runStage(page, "S3");
     await runStage(page, "S4");
+    await preparePrioritizationInventory(page.request);
+    const gap = await firstOpenGap(page.request);
+    await seedTimelineStudy(page.request, gap.gap_id);
     await runStage(page, "S8");
     await runStage(page, "S10", { persist: true });
 

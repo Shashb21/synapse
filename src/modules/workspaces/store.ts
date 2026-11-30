@@ -1,8 +1,9 @@
+import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
 import { randomBytes } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { ensureWorkspaceSchema, setWorkspaceSchemaLookup, sharedDb } from "@/lib/iegp/db";
 import { nowIso } from "@/modules/kernel/ids";
-import { actorForPrincipal, recordAudit } from "@/modules/kernel/audit";
+import { actorForPrincipal, recordAudit, type SqlWriter } from "@/modules/kernel/audit";
 import { DEFAULT_SCHEMA, DEFAULT_WORKSPACE_ID, runInWorkspace } from "./context";
 
 /**
@@ -69,8 +70,8 @@ function ensureTables(): Promise<void> {
 }
 
 type Row = Record<string, unknown>;
-async function rows(query: ReturnType<typeof sql>): Promise<Row[]> {
-  await ensureTables();
+async function rows(query: ReturnType<typeof sql>, options: { readOnly?: boolean } = {}): Promise<Row[]> {
+  if (!options.readOnly) await ensureTables();
   return (await sharedDb().execute(query)) as unknown as Row[];
 }
 
@@ -101,8 +102,8 @@ function toWorkspace(row: Row): Workspace {
   };
 }
 
-export async function getWorkspace(id: string): Promise<Workspace | null> {
-  const found = await rows(sql`select * from workspaces where id = ${id} limit 1`);
+export async function getWorkspace(id: string, options: { readOnly?: boolean } = {}): Promise<Workspace | null> {
+  const found = await rows(sql`select * from workspaces where id = ${id} limit 1`, options);
   return found[0] ? toWorkspace(found[0]) : null;
 }
 
@@ -130,9 +131,9 @@ export async function listAllWorkspaces(): Promise<WorkspaceSummary[]> {
   return found.map((row) => ({ ...toWorkspace(row), member_count: Number(row.member_count ?? 0) }));
 }
 
-export async function memberRole(workspaceId: string, principal: string): Promise<WorkspaceRole | null> {
+export async function memberRole(workspaceId: string, principal: string, options: { readOnly?: boolean } = {}): Promise<WorkspaceRole | null> {
   const found = await rows(sql`
-    select role from workspace_members where workspace_id = ${workspaceId} and principal = ${normalizePrincipal(principal)} limit 1`);
+    select role from workspace_members where workspace_id = ${workspaceId} and principal = ${normalizePrincipal(principal)} limit 1`, options);
   if (!found[0]) return null;
   return found[0].role === "owner" ? "owner" : "member";
 }
@@ -154,9 +155,9 @@ export const WORKSPACE_NAME_MAX = 80;
 
 function workspaceName(raw: string): string {
   const name = raw.trim();
-  if (name.length < 2) throw new Error("Give the workspace a name.");
+  if (name.length < 2) throw new TrustedApplicationError("Give the workspace a name.");
   if (name.length > WORKSPACE_NAME_MAX) {
-    throw new Error(`Keep the workspace name to ${WORKSPACE_NAME_MAX} characters or fewer.`);
+    throw new TrustedApplicationError(`Keep the workspace name to ${WORKSPACE_NAME_MAX} characters or fewer.`);
   }
   return name;
 }
@@ -232,12 +233,21 @@ export async function assertCanCreateWorkspace(principal: string, limit = worksp
 }
 
 /** Marks whether the workspace holds demo data. Set by load demo, cleared by reset to blank. */
-export async function setWorkspaceDemo(workspaceId: string, demo: boolean): Promise<void> {
+export async function setWorkspaceDemo(workspaceId: string, demo: boolean, writer?: SqlWriter): Promise<void> {
+  if (writer) {
+    // A replacement's workspace connection owns the whole change, including this public row.
+    await writer.execute(sql`update public.workspaces set demo = ${demo} where id = ${workspaceId}`);
+    return;
+  }
   await rows(sql`update workspaces set demo = ${demo} where id = ${workspaceId}`);
 }
 
 /** Turns client demo mode on or off (KAN-138). The caller checks it is the platform owner and audits it. */
-export async function setWorkspaceDemoMode(workspaceId: string, on: boolean): Promise<void> {
+export async function setWorkspaceDemoMode(workspaceId: string, on: boolean, writer?: SqlWriter): Promise<void> {
+  if (writer) {
+    await writer.execute(sql`update public.workspaces set demo_mode = ${on} where id = ${workspaceId}`);
+    return;
+  }
   await rows(sql`update workspaces set demo_mode = ${on} where id = ${workspaceId}`);
 }
 
@@ -275,7 +285,7 @@ export async function setWorkspaceAiColumn(workspaceId: string, enabled: boolean
 }
 
 export async function renameWorkspace(args: { workspace_id: string; name: string; by: string }): Promise<void> {
-  if ((await memberRole(args.workspace_id, args.by)) !== "owner") throw new Error("Only the workspace owner can rename it.");
+  if ((await memberRole(args.workspace_id, args.by)) !== "owner") throw new TrustedApplicationError("Only the workspace owner can rename it. Ask the owner to make this change.", "forbidden", 403);
   const name = workspaceName(args.name);
   const before = await getWorkspace(args.workspace_id);
   await rows(sql`update workspaces set name = ${name} where id = ${args.workspace_id}`);
@@ -284,9 +294,9 @@ export async function renameWorkspace(args: { workspace_id: string; name: string
 
 /** Any member may invite; the invitee sees the workspace on their next sign-in. */
 export async function inviteMember(args: { workspace_id: string; email: string; by: string }): Promise<void> {
-  if (!(await memberRole(args.workspace_id, args.by))) throw new Error("You are not a member of this workspace.");
+  if (!(await memberRole(args.workspace_id, args.by))) throw new TrustedApplicationError("Your workspace access has changed. Choose another workspace or ask its owner for access.", "not_member", 403);
   const email = args.email.trim().toLowerCase();
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new Error("Enter a valid email address.");
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new TrustedApplicationError("Enter a valid email address.");
   const before = await memberRole(args.workspace_id, email);
   await addMember({ workspace_id: args.workspace_id, principal: email, role: "member", added_by: args.by });
   await auditWorkspace(
@@ -299,10 +309,10 @@ export async function inviteMember(args: { workspace_id: string; email: string; 
 }
 
 export async function removeMember(args: { workspace_id: string; principal: string; by: string }): Promise<void> {
-  if ((await memberRole(args.workspace_id, args.by)) !== "owner") throw new Error("Only the workspace owner can remove people.");
+  if ((await memberRole(args.workspace_id, args.by)) !== "owner") throw new TrustedApplicationError("Only the workspace owner can remove people. Ask the owner to make this change.", "forbidden", 403);
   const target = normalizePrincipal(args.principal);
   const role = await memberRole(args.workspace_id, target);
-  if (role === "owner") throw new Error("The owner cannot be removed.");
+  if (role === "owner") throw new TrustedApplicationError("The owner cannot be removed.");
   const gone = await rows(sql`
     delete from workspace_members where workspace_id = ${args.workspace_id} and principal = ${target} returning principal`);
   if (gone.length > 0) {
@@ -336,5 +346,5 @@ export async function learningSharingEligible(workspaceId: string): Promise<bool
 /** Persist explicit eligibility through workspace settings. No production caller enables it. */
 export async function setLearningSharingEligible(workspaceId: string, eligible: boolean): Promise<void> {
   const changed = await rows(sql`update workspaces set learning_sharing_eligible = ${eligible} where id = ${workspaceId} returning id`);
-  if (!changed.length) throw new Error("Learning workspace no longer exists.");
+  if (!changed.length) throw new TrustedApplicationError("Learning workspace no longer exists.");
 }

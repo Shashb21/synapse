@@ -51,12 +51,15 @@ import {
   parseFallbacks,
   parseRouteParam,
   routeConfig,
+  routeConfigs,
   setRouteConfig,
   stageHasRoute,
   type RouteConfig,
 } from "@/modules/kernel/routing";
-import { AI_OFF_MESSAGE } from "@/modules/kernel/ai-switch";
+import { aiSwitch, AI_OFF_MESSAGE, setAiEnabled } from "@/modules/kernel/ai-switch";
 import { AI_OFF_OWNER_MESSAGE } from "@/components/platform/control-panel-view";
+import { loadControlPanel } from "@/components/platform/control-panel-load";
+import { STAGE_IDS } from "@/modules/kernel/contracts";
 import { SDLC_DOCS, SPEC_DOCS } from "@/components/admin/sdlc-docs";
 import { formatUtc } from "@/lib/format-time";
 
@@ -191,18 +194,31 @@ describe("KAN-63: set_route validates fallbacks", () => {
     const before = await routeConfig("S9");
     const unknown = await control({ ...base, fallbacks: "anthropic-claude, nope-ai" });
     expect(unknown.status).toBe(400);
-    expect(unknown.body.error).toBe("Unknown fallback provider nope-ai");
+    expect(unknown.body.error).toBe("Choose an available fallback provider from the provider list.");
     const self = await control({ ...base, fallbacks: ["xai-grok"] });
     expect(self.status).toBe(400);
-    expect(String(self.body.error)).toMatch(/xai-grok is this stage's provider/);
+    expect(String(self.body.error)).toMatch(/The primary provider cannot also be its fallback/);
     expect((await control({ ...base, fallbacks: 42 })).status).toBe(400);
     expect(await routeConfig("S9")).toEqual(before);
   });
 
-  it("drops repeats, and an empty field means no fallbacks (not the defaults)", async () => {
-    const deduped = await control({ ...base, fallbacks: "openai, anthropic-claude, openai,  ,anthropic-claude" });
-    expect(deduped.status).toBe(200);
-    expect((await routeConfig("S9")).fallbacks).toEqual(["openai", "anthropic-claude"]);
+  it("preserves stale stored routes for owner correction while runtime reads retain normalization", async () => {
+    await control({ ...base, fallbacks: [] });
+    await sharedDb().execute(sql`update public.routing_config set provider_id = 'deterministic-local', model = 'removed-model', fallbacks = '["deterministic-local", "openai", "openai"]'::jsonb where stage = 'S9'`);
+    const raw = (await routeConfigs({ preserveStored: true })).find(row => row.stage === "S9")!;
+    expect(raw).toMatchObject({ provider_id: "deterministic-local", model: "removed-model", fallbacks: ["deterministic-local", "openai", "openai"] });
+    const runtime = await routeConfig("S9");
+    expect(runtime.provider_id).toBe("xai-grok");
+    expect(runtime.model).not.toBe("removed-model");
+    expect(runtime.fallbacks).not.toContain("deterministic-local");
+  });
+
+  it("rejects repeats, and an empty field means no fallbacks (not the defaults)", async () => {
+    const before = await routeConfig("S9");
+    const rejected = await control({ ...base, fallbacks: "openai, anthropic-claude, openai,  ,anthropic-claude" });
+    expect(rejected.status).toBe(400);
+    expect(rejected.body).toMatchObject({ safe_error: true, error: "Duplicate fallback provider. Remove the repeated entry." });
+    expect(await routeConfig("S9")).toEqual(before);
 
     expect((await control({ ...base, fallbacks: "" })).status).toBe(200);
     expect((await routeConfig("S9")).fallbacks).toEqual([]);
@@ -225,23 +241,39 @@ describe("KAN-63: routes only for stages that call a model", () => {
     for (const stage of ["S0", "S1", "S5"]) {
       const res = await control({ action: "set_route", stage, provider_id: "xai-grok", model: "grok-4" });
       expect(res.status, stage).toBe(400);
-      expect(String(res.body.error)).toMatch(new RegExp(`${stage} does not call a model`));
+      expect(String(res.body.error)).toMatch(/This task does not call a model/);
     }
   });
 
   it("connect_provider no longer exists: provider OAuth was removed (KAN-65)", async () => {
     const res = await control({ action: "connect_provider", provider_id: "nope-ai" });
     expect(res.status).toBe(400);
-    expect(res.body.error).toBe("Unknown action connect_provider");
+    expect(res.body.error).toBe("This action is not available. Reload the page and choose an available action.");
   });
 
-  it("the control panel's AI-off copy is for the owner, not the customer", () => {
+  it("the control panel's AI-off copy is for the owner, not the customer", async () => {
     expect(AI_OFF_OWNER_MESSAGE).toBe("AI is off platform-wide. Turn it on above.");
     expect(AI_OFF_MESSAGE).toMatch(/contact your Synapse administrator/);
     // KAN-68: the customer is not told AI is off, nor sent to a workspace owner with no switch.
     expect(AI_OFF_MESSAGE).not.toMatch(/\bAI\b|workspace owner/);
-    const view = readFileSync(join(process.cwd(), "src/components/platform/control-panel-view.tsx"), "utf8");
-    expect(view).toMatch(/!ai\.enabled\s*\?\s*AI_OFF_OWNER_MESSAGE/);
+    const previous = await aiSwitch();
+    try {
+      await setAiEnabled({ enabled: false, actor_name: "KAN-63 test" });
+      const panel = await loadControlPanel();
+      expect(panel.master).toMatchObject({ status: "ready", value: { enabled: false } });
+      for (const stage of STAGE_IDS) {
+        expect(panel.resolutions[stage], stage).toEqual({
+          status: "ready",
+          value: { state: "off", label: null, message: AI_OFF_OWNER_MESSAGE },
+        });
+      }
+    } finally {
+      await setAiEnabled({
+        enabled: previous.enabled,
+        actor_name: previous.updated_by ?? "KAN-63 test cleanup",
+        rationale: previous.rationale ?? undefined,
+      });
+    }
   });
 });
 

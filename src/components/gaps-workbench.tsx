@@ -1,6 +1,5 @@
 "use client";
 
-import { PriorityBars } from "@/components/matrix/bands";
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import styles from "./gaps-workbench.module.css";
@@ -155,15 +154,21 @@ const PRIORITY_LABELS: Record<GapPriority["band"], string> = { high: "High", med
 
 function PriorityChip({ priority }: { priority?: GapPriority }) {
   if (!priority) return <span className="text-caption text-muted-foreground">—</span>;
-  // Priority has no hue (KAN-158): bars and a word, so it never reads as a status.
+  const tone =
+    priority.band === "high"
+      ? "border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+      : priority.band === "medium"
+        ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+        : priority.band === "low"
+          ? "border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-300"
+          : "border-stone-200 bg-stone-100 text-stone-600 dark:border-stone-500/30 dark:bg-stone-500/10 dark:text-stone-300";
   return (
     <span
-      className="inline-flex items-center gap-1.5 text-callout font-medium text-foreground"
+      className={cn("inline-flex items-center rounded border px-1.5 py-0.5 text-[10.5px] font-medium", tone)}
       title={priority.validated ? "Validated on the Prioritization Matrix" : "Draft — not validated yet"}
     >
-      <PriorityBars band={priority.band} />
       {PRIORITY_LABELS[priority.band]}
-      {priority.validated ? null : <span className="font-normal text-muted-foreground">draft</span>}
+      {priority.validated ? null : <span className="ml-1 font-normal opacity-70">draft</span>}
     </span>
   );
 }
@@ -192,10 +197,10 @@ function SortHeader({
         type="button"
         onClick={() => onSort(column)}
         aria-label={`Sort by ${label}`}
-        className="inline-flex items-center gap-1 text-caption text-muted-foreground hover:text-foreground"
+        className="inline-flex items-center gap-1 text-caption uppercase tracking-[0.08em] text-muted-foreground hover:text-foreground"
       >
         {label}
-        <span aria-hidden className={cn("text-caption", active ? "text-foreground" : "opacity-40")}>
+        <span aria-hidden className={cn("text-[9px]", active ? "text-foreground" : "opacity-40")}>
           {active && sort!.dir === "desc" ? "▼" : "▲"}
         </span>
       </button>
@@ -204,7 +209,7 @@ function SortHeader({
 }
 
 const selectClass =
-  "h-8 rounded-md border border-input bg-card px-2 text-caption text-foreground focus-visible:outline-2 focus-visible:outline-ring";
+  "h-8 rounded-md border border-input bg-card px-2 text-[11.5px] text-foreground focus-visible:outline-2 focus-visible:outline-ring";
 
 /**
  * Evidence Inventory (KAN-8, the owner's Figma design): a Jira-style list of every
@@ -214,6 +219,7 @@ export function GapsWorkbench({
   cards,
   availableTactics,
   readyForPrioritize,
+  readiness,
   initialFilter,
   initialAttention = false,
   settingOptions = [],
@@ -223,6 +229,7 @@ export function GapsWorkbench({
   cards: ReviewGapCard[];
   availableTactics: TacticLibraryItem[];
   readyForPrioritize: boolean;
+  readiness?: Parameters<typeof InventoryReadiness>[0]["readiness"];
   initialFilter?: ReviewGapFilter;
   initialAttention?: boolean;
   settingOptions?: string[];
@@ -350,7 +357,7 @@ export function GapsWorkbench({
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Search gaps…"
                 aria-label="Search gaps"
-                className="h-8 w-56 rounded-md border border-input bg-muted/50 px-2.5 text-caption text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                className="h-8 w-56 rounded-md border border-input bg-muted/50 px-2.5 text-[11.5px] text-foreground placeholder:text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring"
               />
               <span className="ml-auto text-caption text-muted-foreground" aria-live="polite">
                 Showing {visible.length} of {cards.length} gaps · counts below cover all gaps
@@ -432,9 +439,9 @@ export function GapsWorkbench({
                   <SortHeader label="Gap" column="name" sort={sort} onSort={onSort} />
                   <SortHeader label="Domain" column="domain" sort={sort} onSort={onSort} className="w-[150px]" />
                   <SortHeader label="Evidence status" column="status" sort={sort} onSort={onSort} className="w-[160px]" />
-                  <th scope="col" className="px-3 py-2 text-left text-caption font-semibold text-muted-foreground">Review state and next action</th>
+                  <th scope="col" className="px-3 py-2 text-left text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">Review state and next action</th>
                   <SortHeader label="Priority" column="priority" sort={sort} onSort={onSort} className="w-[110px]" />
-                  <th scope="col" className="w-[130px] px-3 py-2 text-left text-caption font-semibold text-muted-foreground">
+                  <th scope="col" className="w-[130px] px-3 py-2 text-left text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">
                     Setting
                   </th>
                   <SortHeader label="Tactics" column="tactics" sort={sort} onSort={onSort} className="w-[84px]" />
@@ -499,7 +506,12 @@ export function GapsWorkbench({
                           <div data-next-action>
                             {tasks[0] ? <>
                               <p className="mb-2 mt-1 text-callout text-foreground">{REVIEW_REASONS[tasks[0]]}</p>
-                              <Button type="button" size="sm" variant="default" className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left" aria-expanded={open} onClick={() => {
+                              <Button type="button" size="sm" variant="default" className="h-auto min-h-8 max-w-full whitespace-normal py-1.5 text-left" aria-expanded={open} onClick={(event) => {
+                                if (open) {
+                                  setOpenId(null);
+                                  event.currentTarget.focus();
+                                  return;
+                                }
                                 setOpenId(card.gap_id);
                                 setFocusTask((previous) => ({ label: tasks[0], sequence: (previous?.sequence ?? 0) + 1 }));
                               }}>{reviewTaskLabel(tasks[0])}</Button>
@@ -515,7 +527,7 @@ export function GapsWorkbench({
                         </td>
                         <td className="px-3 py-2 align-top text-caption text-muted-foreground">
                           <span className="mb-1 block text-caption text-muted-foreground md:hidden">Tactics</span>{card.tactics.length}
-                          {card.needs_review ? <span className="ml-1 text-unknown-foreground">· review</span> : null}
+                          {card.needs_review ? <span className="ml-1 text-amber-700 dark:text-amber-300">· review</span> : null}
                         </td>
                       </tr>
                       {open && focusTask ? <tr><td colSpan={8} className="bg-muted/30 px-3 py-3">
@@ -535,7 +547,7 @@ export function GapsWorkbench({
         <AddTacticsButton variant="outline" inUse={customTypesInUse(availableTactics)} />
       </div>
       <p className="-mt-2 text-caption text-muted-foreground">{GAPS_TACTIC_HELPER}</p>
-      <InventoryReadiness cards={cards} readyForPrioritize={readyForPrioritize} />
+      <InventoryReadiness cards={cards} readyForPrioritize={readyForPrioritize} readiness={readiness} />
       <div className="rounded-lg border border-border bg-card p-4">
         {readyForPrioritize ? (
           <>
@@ -550,7 +562,7 @@ export function GapsWorkbench({
               href="/?place=plan"
             />
           </>
-        ) : cards.length === 0 ? (
+        ) : cards.length === 0 && !readiness?.liveCount ? (
           // No gaps: there is nothing to confirm yet, so name the first step, not "0 unconfirmed" (KAN-68).
           <>
             <h2 className="text-body font-semibold">Add gaps first</h2>
@@ -563,8 +575,7 @@ export function GapsWorkbench({
           <>
             <h2 className="text-body font-semibold">Review outstanding gap assessments</h2>
             <p className="mt-1 text-callout text-muted-foreground">
-              You can open the
-              Prioritization Matrix now, but it only has the gaps already confirmed as Open.
+              You can view saved placements in the Prioritization Matrix. Resolve the blockers above before scoring, placing or validating gaps.
             </p>
           </>
         )}

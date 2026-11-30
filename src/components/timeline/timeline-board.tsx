@@ -1,5 +1,6 @@
 "use client";
 
+import { AcceptedIdeationContext, type AcceptedContext } from "@/components/ideation/evidence-context";
 import { useMemo, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -92,15 +93,17 @@ export function layoutLabel(ai: boolean, empty: boolean): string {
  * count from this date; it is prefilled with today and the person can change
  * it before running (KAN-16: nothing is assumed out of sight).
  */
-export function AnchoredLayoutButton({ label, identity }: { label: string; identity: ActionIdentity }) {
-  const [anchor, setAnchor] = useState(() => new Date().toISOString().slice(0, 10));
+export function AnchoredLayoutButton({ label, identity, demoAnchor }: { label: string; identity: ActionIdentity; demoAnchor?: string }) {
+  const [editableAnchor, setAnchor] = useState(() => new Date().toISOString().slice(0, 10));
+  const anchor = demoAnchor ?? editableAnchor;
   return (
     <span className="inline-flex flex-wrap items-center gap-2">
       <label className="inline-flex items-center gap-1 text-caption text-muted-foreground">
-        Plan starts
+        {demoAnchor ? "Velmara demo starts" : "Plan starts"}
         <input
           type="date"
           value={anchor}
+          readOnly={Boolean(demoAnchor)}
           onChange={(event) => setAnchor(event.target.value)}
           title="Model start estimates count from this date"
           data-testid="timeline-anchor"
@@ -125,6 +128,7 @@ export function TimelineBoard({
   model,
   view,
   today,
+  demoAnchor,
   identity,
   plan,
   history,
@@ -137,12 +141,14 @@ export function TimelineBoard({
   addable = [],
   issues = [],
   gapBlockers = [],
-  viewingVersion = null,
+  viewingVersion = null, acceptedContexts = [],
 }: {
   model: TimelineModel;
+  acceptedContexts?: AcceptedContext[];
   /** The gap-grouped view the chart draws (KAN-25). */
   view: GapTimelineView;
   today: string;
+  demoAnchor?: string;
   identity: ActionIdentity;
   plan: PlanView | null;
   history: PlanView[];
@@ -224,7 +230,7 @@ export function TimelineBoard({
           <p className="text-callout text-foreground">
             {plan ? (
               <>
-                Saved v{plan.version} · <span className="">{plan.status}</span> by {plan.saved_by} ·{" "}
+                Saved v{plan.version} · <span className="uppercase">{plan.status}</span> by {plan.saved_by} ·{" "}
                 {plan.saved_at.slice(0, 16).replace("T", " ")}
               </>
             ) : (
@@ -245,7 +251,7 @@ export function TimelineBoard({
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {canRun ? (
-            <AnchoredLayoutButton label={layoutLabel(ai, false)} identity={identity} />
+            <AnchoredLayoutButton label={layoutLabel(ai, false)} identity={identity} demoAnchor={demoAnchor} />
           ) : null}
           {canReschedule && addable.length > 0 ? (
             <ManualDatesDialog
@@ -352,9 +358,9 @@ export function TimelineBoard({
       ) : null}
 
       {!viewingVersion && issues.length + gapBlockers.length > 0 ? (
-        <details className="grid gap-1 border border-unknown/40 bg-unknown/10 p-3 rounded-lg" data-testid="final-save-checklist">
+        <details className="grid gap-1 border border-amber-500/50 bg-amber-50 p-3 rounded-lg dark:bg-amber-950/30" data-testid="final-save-checklist">
           <summary className="cursor-pointer text-callout font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-ring">
-            <AlertTriangle className="inline size-4 text-unknown-foreground" aria-hidden /> Before this can be saved as final (
+            <AlertTriangle className="inline size-4 text-amber-600" aria-hidden /> Before this can be saved as final (
             {plural(issues.length + gapBlockers.length, "item")})
             <span className="ml-2 font-normal">A draft can still be saved. Expand to review blockers.</span>
           </summary>
@@ -403,7 +409,7 @@ export function TimelineBoard({
       ) : null}
 
       {!hasRows ? (
-        <EmptyTimeline identity={identity} unscheduled={model.unscheduled} ai={ai} canRun={canRun} />
+        <EmptyTimeline identity={identity} unscheduled={model.unscheduled} ai={ai} canRun={canRun} demoAnchor={demoAnchor} />
       ) : (
         <>
         <div
@@ -419,7 +425,7 @@ export function TimelineBoard({
             className={cn(
               "rounded-md border px-2.5 py-1 text-caption font-medium",
               showDependencies
-                ? "border-primary/40 bg-primary/10 text-primary "
+                ? "border-primary/40 bg-primary/10 text-indigo-800 dark:text-indigo-300"
                 : "border-border bg-background text-muted-foreground",
             )}
           >
@@ -455,7 +461,7 @@ export function TimelineBoard({
             <>
               <span className="h-5 w-px bg-border" aria-hidden />
               <div role="group" aria-label="Setting" className="flex flex-wrap items-center gap-1">
-                <span className="text-caption font-semibold text-muted-foreground">Setting</span>
+                <span className="text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">Setting</span>
                 {[null, ...settingTags].map((tag) => (
                   <button
                     key={tag ?? "all"}
@@ -556,7 +562,7 @@ export function TimelineBoard({
           {selected ? (
             <>
               <SheetHeader>
-                <SheetTitle className="text-headline">{selected.tactic_name}</SheetTitle>
+                <SheetTitle className="text-[15px]">{selected.tactic_name}</SheetTitle>
                 <SheetDescription className="text-callout">
                   {tacticTypeLabel({ type: selected.tactic_type, custom_type: selected.tactic_custom_type })} ·{" "}
                   {selected.tactic_status.replaceAll("_", " ")}
@@ -589,7 +595,7 @@ export function TimelineBoard({
                     </Badge>
                   ) : null}
                   {datedSelection && estimatedFields(datedSelection.meta.schedule_basis).length > 0 ? (
-                    <Badge variant="outline" className="border-unknown text-caption text-unknown-foreground" data-testid="estimate-badge">
+                    <Badge variant="outline" className="border-amber-500 text-caption text-amber-700" data-testid="estimate-badge">
                       {datedSelection.meta.estimate_stale ? "Estimate — out of date" : "Estimate"}
                     </Badge>
                   ) : null}
@@ -653,7 +659,7 @@ export function TimelineBoard({
                     {datedSelection.meta.manual ? <Row label="Added" value="by hand" /> : null}
                   </dl>
                   {estimatedFields(datedSelection.meta.schedule_basis).length > 0 ? (
-                    <div className="mt-2 grid gap-1 border border-unknown/40 bg-unknown/10 p-2">
+                    <div className="mt-2 grid gap-1 border border-amber-500/50 bg-amber-50 p-2 dark:bg-amber-950/30">
                       <p className="text-caption text-foreground">
                         {datedSelection.meta.estimate_stale
                           ? "These dates were estimated by the model before the tactic or its design changed. Check them."
@@ -729,6 +735,7 @@ export function TimelineBoard({
 
                 <section>
                   <h3 className="text-callout font-medium text-foreground">Design</h3>
+                  <AcceptedIdeationContext contexts={acceptedContexts} tacticId={selected.tactic_id} expansionId={selected.expansion_id} />
                   <dl className="mt-1 grid gap-1 text-callout text-muted-foreground">
                     <Row label="Evidence question" value={selected.meta.evidence_question} />
                     <Row label="Population" value={selected.meta.population} />
@@ -809,11 +816,13 @@ function EmptyTimeline({
   unscheduled,
   ai,
   canRun,
+  demoAnchor,
 }: {
   identity: ActionIdentity;
   unscheduled: TimelineModel["unscheduled"];
   ai: boolean;
   canRun: boolean;
+  demoAnchor?: string;
 }) {
   return (
     <section className="border border-border bg-card p-4 rounded-lg">
@@ -831,7 +840,7 @@ function EmptyTimeline({
       ) : null}
       {canRun ? (
         <div className="mt-3">
-          <AnchoredLayoutButton label={layoutLabel(ai, true)} identity={identity} />
+          <AnchoredLayoutButton label={layoutLabel(ai, true)} identity={identity} demoAnchor={demoAnchor} />
         </div>
       ) : null}
     </section>

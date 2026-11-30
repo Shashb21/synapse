@@ -42,7 +42,7 @@ export function GapStatusDisagreement({
     );
   }
   return (
-    <p className="text-callout leading-5 text-unknown-foreground" role="status">
+    <p className="text-callout leading-5 text-amber-700 dark:text-amber-300" role="status">
       This gap was set to {GAP_STATUS_LABELS[override.status]} by hand, but the status computed from its mapped tactics is now{" "}
       {computedStatus ? GAP_STATUS_LABELS[computedStatus] : "a different status"}. The hand-set status is kept. To use the
       computed status instead, open the status dialog.
@@ -204,12 +204,12 @@ export function GapStatusOverride({
                 }}
               />
               {reasonError ? (
-                <p id={reasonErrorId} role="alert" className="text-callout text-destructive">{reasonError}</p>
+                <p id={reasonErrorId} role="alert" className="text-sm text-destructive">{reasonError}</p>
               ) : (
                 <p className="text-caption text-muted-foreground">Required. Empty reason does not save.</p>
               )}
             </div>
-            {error ? <p id={saveErrorId} role="alert" className="text-callout text-destructive">{error}</p> : null}
+            {error ? <p id={saveErrorId} role="alert" className="text-sm text-destructive">{error}</p> : null}
           </div>
           <DialogFooter>
             <DialogClose render={<Button type="button" size="sm" variant="outline" />}>

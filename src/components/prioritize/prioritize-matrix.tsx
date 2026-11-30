@@ -53,6 +53,16 @@ export type PrioritizeGap = {
 
 type Point = { x: number; y: number };
 
+/** Optional quadrant guidance shared by the first axis choice and the active matrix. */
+function MatrixPlacementHelp() {
+  return (
+    <details className="mt-2 min-w-0 text-sm text-muted-foreground">
+      <summary className="w-fit max-w-full cursor-pointer break-words rounded-sm text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">How matrix placement works</summary>
+      <p className="mt-2 max-w-2xl break-words leading-5">Changing axes changes the plotted view. Top-right is Prioritize (High), top-left Plan (Medium), bottom-right Monitor (Low) and bottom-left Defer. The quadrant only suggests a priority: you validate it with a rationale.</p>
+    </details>
+  );
+}
+
 /** Favourable-scale point (100 = priority end) → CSS offsets: the priority corner is top-right, as in the design. */
 function toOffsets(point: Point) {
   return { left: point.x, top: 100 - point.y };
@@ -83,8 +93,8 @@ async function runPrioritization(args: {
   yAxis: string;
   setting: string;
   onlyMissing: boolean;
-}): Promise<{ ok: boolean; error?: string; summary?: string; mode?: string }> {
-  const res = await postJson("/api/modules", {
+}): Promise<{ ok: boolean; error?: string; summary?: string; replayed?: boolean }> {
+  const res = await postJson<{ summary?: string; execution_source?: "demo_replay" }>("/api/modules", {
       stage: "S8",
       input: {
         gap_ids: args.gapIds,
@@ -96,8 +106,15 @@ async function runPrioritization(args: {
       actor_name: args.identity.actor_name,
       actor_function: args.identity.actor_function,
     });
-  const json = res.json as { error?: string; summary?: string; mode?: string };
-  return res.ok ? { ok: true, summary: json.summary, mode: json.mode } : { ok: false, error: json.error ?? "Prioritization failed" };
+  const { json } = res;
+  return res.ok
+    ? { ok: true, summary: json.summary, replayed: json.execution_source === "demo_replay" }
+    : { ok: false, error: json.error ?? "Prioritization failed" };
+}
+
+function priorityRunSummary(result: { summary?: string; replayed?: boolean }) {
+  if (result.replayed) return result.summary ? `${result.summary} · Recorded Velmara demo` : "Recorded Velmara demo";
+  return result.summary;
 }
 
 async function saveAxes(scope: string, xAxis: string, yAxis: string): Promise<string | null> {
@@ -202,7 +219,7 @@ export function AxisChooser({
       });
       if (!result.ok) {
         setPending(false);
-        setError(result.error ?? "Prioritization failed");
+        setError(`Axes saved, but gap suggestions could not finish. Review the matrix and continue with manual placement. ${result.error ?? "Check current placements before running suggestions again."}`);
         refresh();
         return;
       }
@@ -220,15 +237,15 @@ export function AxisChooser({
   return (
     <section className="grid gap-4 border border-border bg-card/40 p-4" aria-labelledby="axis-chooser">
       <div>
-        <h2 id="axis-chooser" className="text-headline font-medium text-foreground">
+        <h2 id="axis-chooser" className="text-[15px] font-medium text-foreground">
           1. Choose axes for {scopeLabel}
         </h2>
-        <p className="mt-1 max-w-2xl text-callout leading-5 text-muted-foreground">
+        <p className="mt-1 max-w-2xl text-sm leading-5 text-muted-foreground">
           {ai
             ? "Pick the two axes for the matrix. The model places each Open gap as a first draft; you then drag gaps to change their priority and validate each one."
-            : "Pick the two axes for the matrix. You place each Open gap yourself: type its scores or band, or drop it on the matrix, then validate it."}{" "}
-          Changing axes changes the plotted view. Saved priorities apply across all settings. Review placement, then validate priority with your reason. Top-right is Prioritize (High), top-left Plan (Medium), bottom-right Monitor (Low) and bottom-left Defer. The quadrant only suggests a priority: you validate it with a rationale.
+            : "Pick the two axes for the matrix. You place each Open gap yourself: type its scores or band, or drop it on the matrix, then validate it."} Saved priorities apply across all settings. Review placement, then validate priority with your reason.
         </p>
+        <MatrixPlacementHelp />
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <AxisSelect label="Vertical axis (Y)" value={yAxis} onChange={setYAxis} axes={axes} exclude={xAxis} />
@@ -242,7 +259,7 @@ export function AxisChooser({
         </p>
       ) : null}
       {error ? (
-        <p role="alert" className="text-callout text-destructive">
+        <p role="alert" className="text-sm text-destructive">
           {error}
         </p>
       ) : null}
@@ -267,7 +284,7 @@ export function AxisChooser({
           </button>
         ) : null}
         {!mayPrioritize ? (
-          <span className="text-caption text-muted-foreground">Your role may not prioritize.</span>
+          <span className="text-caption text-muted-foreground">Priority editing is unavailable.</span>
         ) : (
           <span className="text-caption text-muted-foreground">
             {gapIds.length} Open gap{gapIds.length === 1 ? "" : "s"} in {scopeLabel}
@@ -298,7 +315,7 @@ function QuadrantBackdrop() {
         >
           <span
             className={cn(
-              "absolute text-caption font-medium",
+              "absolute text-caption font-medium uppercase tracking-wide",
               cell.className.includes("top") ? "top-1.5" : "bottom-1.5",
               cell.className.includes("left") ? "left-2" : "right-2",
             )}
@@ -391,6 +408,7 @@ export function PrioritizeMatrix({
       refresh(() => {
         setBusy(null);
         if (!result.ok) setMessage({ text: result.error ?? "Could not place the new gaps.", error: true });
+        else if (result.replayed) setMessage({ text: priorityRunSummary(result)!, error: false });
       });
     });
   }, [ai, unplaced, mayPrioritize, identity, xAxis.id, yAxis.id, scope, refresh]);
@@ -402,11 +420,9 @@ export function PrioritizeMatrix({
   });
   const placed = view.filter((row) => row.point);
   const validatedCount = view.filter((row) => row.validated).length;
-  // The design's priority chips: each counts the gaps on the canvas in its band and
-  // highlights them, so the chips, canvas and band lists always agree (KAN-158).
-  // Gaps not on the canvas yet are counted under "Not placed yet".
+  // The design's priority chips: each counts its gaps and highlights them on the canvas.
   const [highlight, setHighlight] = useState<Band | null>(null);
-  const bandCounts = Object.fromEntries(BANDS.map((b) => [b, placed.filter((row) => row.band === b).length])) as Record<Band, number>;
+  const bandCounts = Object.fromEntries(BANDS.map((b) => [b, view.filter((row) => row.band === b).length])) as Record<Band, number>;
 
   function pointFromEvent(event: PointerEvent): Point | null {
     const rect = plotRef.current?.getBoundingClientRect();
@@ -548,7 +564,10 @@ export function PrioritizeMatrix({
     refresh(() => {
       setBusy(null);
       if (!result.ok) showError(result.error ?? "Re-suggest failed");
-      else setMessage(result.summary ? { text: result.summary, error: false } : null);
+      else {
+        const text = priorityRunSummary(result);
+        setMessage(text ? { text, error: false } : null);
+      }
     });
   }
 
@@ -573,7 +592,8 @@ export function PrioritizeMatrix({
         setting: scope,
         onlyMissing: true,
       });
-      if (!result.ok) showError(result.error ?? "Prioritization failed");
+      if (!result.ok) showError(`Axes saved, but gap suggestions could not finish. Review the matrix and continue with manual placement. ${result.error ?? "Check current placements before running suggestions again."}`);
+      else if (result.replayed) setMessage({ text: priorityRunSummary(result)!, error: false });
     }
     refresh(() => setBusy(null));
   }
@@ -581,13 +601,14 @@ export function PrioritizeMatrix({
   return (
     <div ref={matrixRef} className="grid gap-4">
       <div>
-        <h2 className="text-headline font-medium text-foreground">1. Choose axes</h2>
+        <h2 className="text-[15px] font-medium text-foreground">1. Choose axes</h2>
         <p className="mt-1 text-callout leading-5 text-muted-foreground">Changing axes changes the plotted view for this setting and saves immediately. Priority applies across all settings.</p>
+        <MatrixPlacementHelp />
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 text-callout text-muted-foreground" data-testid="matrix-axes">
           <label className="inline-flex items-center gap-1.5">
-            <span className="text-caption font-semibold">Vertical</span>
+            <span className="text-caption font-semibold uppercase tracking-[0.08em]">Vertical</span>
             <select
               aria-label="Vertical axis (Y)"
               value={yAxis.id}
@@ -604,7 +625,7 @@ export function PrioritizeMatrix({
           </label>
           <span aria-hidden>×</span>
           <label className="inline-flex items-center gap-1.5">
-            <span className="text-caption font-semibold">Horizontal</span>
+            <span className="text-caption font-semibold uppercase tracking-[0.08em]">Horizontal</span>
             <select
               aria-label="Horizontal axis (X)"
               value={xAxis.id}
@@ -641,8 +662,11 @@ export function PrioritizeMatrix({
         </div>
       </div>
       <div>
-        <h2 className="text-headline font-medium text-foreground">2. Review placement</h2>
-        <p className="mt-1 text-callout leading-5 text-muted-foreground">Select a gap to review its context and scores. Save a draft placement, then validate priority with your own reason in the gap details.</p>
+        <h2 className="text-[15px] font-medium text-foreground">2. Review placement</h2>
+        <p className="mt-1 text-callout leading-5 text-muted-foreground">
+          Select a gap to review its context and scores.
+          {mayPrioritize ? " Save a draft placement, then validate priority with your own reason in the gap details." : null}
+        </p>
       </div>
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Highlight a priority">
         {BANDS.map((b) => {
@@ -654,7 +678,7 @@ export function PrioritizeMatrix({
               aria-pressed={on}
               onClick={() => setHighlight(on ? null : b)}
               className={cn(
-                "inline-flex items-center gap-2 rounded-lg border bg-card px-3 py-1.5 text-caption transition-colors",
+                "inline-flex items-center gap-2 rounded-lg border bg-card px-3 py-1.5 text-[11.5px] transition-colors",
                 on ? "border-current" : "border-border hover:bg-muted",
               )}
               style={on ? { color: BAND_TOKENS[b] } : undefined}
@@ -667,7 +691,7 @@ export function PrioritizeMatrix({
         })}
       </div>
       {message?.error ? (
-        <p role="alert" className="text-callout text-destructive">
+        <p role="alert" className="text-sm text-destructive">
           {message.text}
         </p>
       ) : null}
@@ -783,7 +807,7 @@ export function PrioritizeMatrix({
           <GapPanel gapId={selectedId} onClose={() => setSelectedId(null)}
             returnFocusRef={gapTriggerRef}
             refreshVersion={JSON.stringify([gaps.find(gap => gap.gap_id === selectedId)?.version, gaps.find(gap => gap.gap_id === selectedId)?.context_version, tacticsUnlocked])}
-            priorityEditor={{ xAxis, yAxis, identity, mayPrioritize }} />
+            priorityEditor={{ xAxis, yAxis, setting: scope === "all" ? undefined : scope, identity, mayPrioritize }} />
           <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
             {unplaced.length > 0 && !busy ? (
               <section aria-label="Gaps not placed yet">
@@ -793,7 +817,7 @@ export function PrioritizeMatrix({
                 <p className="mb-1 text-caption leading-4 text-muted-foreground">
                   {mayPrioritize
                     ? "Drag a gap onto the matrix: where you drop it sets its two scores. Or select it to type them."
-                    : "Your role may view the matrix but not place gaps."}
+                    : "Select a gap to review its details."}
                 </p>
                 <ul className="grid grid-cols-[minmax(0,1fr)] gap-0.5">
                   {unplaced.map((gap) => (
@@ -804,7 +828,7 @@ export function PrioritizeMatrix({
                         data-gap-id={gap.gap_id}
                         onPointerDown={(event) => onListPointerDown(event, gap.gap_id)}
                         onClick={(event) => { if (suppressGapClick.current) { suppressGapClick.current = false; return; } gapTriggerRef.current = event.currentTarget; setSelectedId(gap.gap_id); }}
-                        aria-label={`${gap.gap_name}: not placed. Drag onto the matrix, or select to type its scores.`}
+                        aria-label={`${gap.gap_name}: not placed. ${mayPrioritize ? "Drag onto the matrix, or select to type its scores." : "Select to review details."}`}
                         className={cn(
                           "flex w-full touch-none select-none items-center gap-1.5 rounded px-1.5 py-1 text-left text-callout hover:bg-muted",
                           mayPrioritize && "cursor-grab active:cursor-grabbing",
@@ -838,7 +862,9 @@ export function PrioritizeMatrix({
                     {BAND_LABELS[band]}
                     <span className="font-normal text-muted-foreground">{rows.length}</span>
                   </h3>
-                  {rows.length === 0 ? null : (
+                  {rows.length === 0 ? (
+                    <p className="text-caption text-muted-foreground">None</p>
+                  ) : (
                     <ul className="grid grid-cols-[minmax(0,1fr)] gap-0.5">
                       {rows.map(({ gap, validated }) => (
                         <li key={gap.gap_id}>

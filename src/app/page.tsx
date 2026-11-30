@@ -14,14 +14,14 @@ import { AiOnly } from "@/components/platform/ai-status";
 import { StepWaiting } from "@/components/step-waiting";
 import { RejectedTactics, SetAsideGaps } from "@/components/restore-actions";
 import { aiSections } from "@/modules/kernel/ai-switch";
-import { noAiSections, type AiSections } from "@/modules/kernel/ai-sections";
-import { currentWorkspaceIsDemo } from "@/modules/workspaces/session";
+import { type AiSections } from "@/modules/kernel/ai-sections";
+import { currentWorkspace } from "@/modules/workspaces/session";
 import { loadState } from "@/lib/iegp/store";
 import { listPlacements } from "@/modules/stages/s8-prioritization/module";
 import {
   buildPlanWorkspace,
   defaultPlanPlace,
-  gapsReadyForPrioritize,
+  gapPrioritizationReadiness,
   isPlanPlace,
   planGates,
   REVIEW_GAP_FILTERS,
@@ -91,10 +91,11 @@ export default async function HomePage({
   const workspace = buildPlanWorkspace(state);
   const gates = planGates(state);
   // Each place follows its own AI section (KAN-53): Upload ingestion, Matrix prioritization, Ideation.
-  const sections = await aiSections().catch(() => noAiSections());
+  const sections = await aiSections();
   const ai = sections.ingestion;
   // Demo source files are offered only in a workspace that holds the Velmara demo.
-  const demo = await currentWorkspaceIsDemo();
+  const selectedWorkspace = await currentWorkspace();
+  const demo = selectedWorkspace?.demo === true;
   // With AI off nothing is ingested, so Gaps never waits for a source.
   const gapsUnlocked = gates.gapsUnlocked || !ai;
   const params = await searchParams;
@@ -106,7 +107,8 @@ export default async function HomePage({
   const fallback: PlanPlace = !ai && suggested === "upload" ? "gaps" : suggested;
   if (!ai && requested === "upload") redirect("/?place=gaps");
   const place: PlanPlace = isPlanPlace(requested) ? requested : fallback;
-  const ready = gapsReadyForPrioritize(state);
+  const readiness = gapPrioritizationReadiness(state);
+  const ready = readiness.blockers.length === 0;
   const gapFilter = (REVIEW_GAP_FILTERS as readonly string[]).includes(params.gap_filter ?? "")
     ? (params.gap_filter as ReviewGapFilter)
     : undefined;
@@ -131,7 +133,7 @@ export default async function HomePage({
           />
           <IngestPanel sources={state.sources} demoFiles={demo} />
         </AiOnly>
-        <InventoryReadiness cards={workspace.review} readyForPrioritize={ready} />
+        <InventoryReadiness cards={workspace.review} readyForPrioritize={ready} readiness={readiness} />
       </>
     );
   } else if (place === "gaps") {
@@ -155,6 +157,7 @@ export default async function HomePage({
           cards={workspace.review}
           availableTactics={workspace.availableTactics}
           readyForPrioritize={ready}
+          readiness={readiness}
           initialFilter={gapFilter}
           initialAttention={params.gap_attention === "needs_attention"}
           settingOptions={settingOptions(state)}
@@ -179,7 +182,7 @@ export default async function HomePage({
         {!gates.planUnlocked ? (
           <StepWaiting
             title="Waiting on Gaps"
-            body="Prioritize needs every live gap validated, with Partially Addressed gaps split or rewritten. Until then the matrix shows only the gaps already validated as Open, so priorities will be incomplete."
+            body="Confirm every live evidence assessment and resolve outstanding coverage before prioritizing gaps."
             href="/?place=gaps"
             cta="Go to Gaps"
           />
@@ -200,7 +203,7 @@ export default async function HomePage({
       {pane}
       {place === "upload" ? (
         <div className="mt-8">
-          <LockForm label="Reset to blank slate" action="reset" confirmLabel="Reset" />
+          <LockForm label="Reset to blank slate" action="reset" confirmLabel="Reset" extra={{ expected_workspace_id: selectedWorkspace?.id ?? "" }} />
         </div>
       ) : null}
     </AppShell>

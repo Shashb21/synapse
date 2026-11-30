@@ -15,7 +15,7 @@ import { MAX_UPLOAD_BYTES, TOO_LARGE, UPLOAD_ACCEPT, UPLOAD_FORMATS_LABEL, uploa
 import { postIngest } from "@/lib/ingest/post-ingest";
 
 const FIELD = "h-8 w-full rounded-lg border border-input bg-card px-2.5 text-callout text-foreground";
-const LABEL = "grid gap-1 text-caption font-semibold text-muted-foreground";
+const LABEL = "grid gap-1 text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground";
 
 /** A file's bytes as base64, via a data URL so a large file never goes through a spread. */
 function readBase64(file: File): Promise<string> {
@@ -101,14 +101,15 @@ export function AddSourceForm({ demoFiles = false }: { demoFiles?: boolean }) {
         source_type: String(data.get("source_type") ?? ""),
         stakeholder_function: String(data.get("stakeholder_function") ?? ""),
       }, setProgress, ingestRequest.current.signal);
-    const json = res.json as { error?: string; stage?: string };
+    const { json } = res;
     setPending(false);
     if (!res.ok) {
       setError(json.error ?? "Could not read the source. Try again.");
       setMappingFailed(json.stage === "S4");
       return;
     }
-    setDone(`Processed “${title.trim()}”. Review its results on Evidence Inventory.`);
+    const source = json.execution_source === "demo_replay" ? " Includes recorded Velmara steps." : "";
+    setDone(`Processed “${title.trim()}”.${source} Review its results on Evidence Inventory.`);
     setTitle("");
     setText("");
     clearFile();
@@ -209,7 +210,7 @@ export function AddSourceForm({ demoFiles = false }: { demoFiles?: boolean }) {
         )}
         {error ? (
           <div className="grid gap-2">
-            <p role="alert" className="text-callout text-destructive">
+            <p role="alert" className="text-sm text-destructive">
               {error}
             </p>
             {mappingFailed ? (

@@ -1,3 +1,4 @@
+import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
 /** Compare retained incoming claims using the routed model and canonical source review operations. */
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
@@ -12,12 +13,14 @@ import { requirementSourceVersion } from "@/lib/iegp/requirement-basis";
 import { createSourceDiscrepancy, linkSourceSupport, sourceReviewCitationCurrent } from "@/lib/iegp/source-review";
 import { aiSectionEnabled } from "@/modules/kernel/ai-switch";
 import { completionFor, resolveRoute } from "@/modules/kernel/routing";
-import { closeRun, openRun, RunRecorder } from "@/modules/kernel/observability";
+import { closeRun, openRun, RunRecorder, SOURCE_COMPARISON_MODULE, withRunningSourceComparison } from "@/modules/kernel/observability";
+import { currentModelRun, ModelRunStop } from "@/modules/kernel/model-run";
 import { newId, nowIso } from "@/modules/kernel/ids";
 import { scopedWorkspaceId } from "@/modules/workspaces/context";
 import type { Actor, ResolvedRoute } from "@/modules/kernel/contracts";
 import type { IegpState } from "@/lib/iegp/types";
 import type { ComparisonOutcome, SourceComparison, SourceComparisonView } from "./comparison-types";
+import { validateQuoteAgainstBlock } from "./quote-validator";
 
 const outcomeSchema = z.object({
   block_id: z.string().min(1), passage: z.string().trim().min(1),
@@ -36,7 +39,7 @@ function hash(value: unknown): string { return createHash("sha256").update(JSON.
 /** Exactly the same-plan current records and retained provenance used for matching. */
 async function facts(state: IegpState, sourceId: string) {
   const source = state.sources.find(s => s.id === sourceId);
-  if (!source) throw new Error("Comparison source not found in this plan.");
+  if (!source) throw new TrustedApplicationError("Comparison source not found in this plan.", "not_found", 404);
   const sorted = <T extends { id: string }>(rows: T[]) => [...rows].sort((a, b) => a.id.localeCompare(b.id));
   const gaps = sorted(state.gaps.filter(isLiveGap));
   const tactics = sorted(state.tactics.filter(t => t.review_status === "accepted"));
@@ -44,7 +47,9 @@ async function facts(state: IegpState, sourceId: string) {
     .filter(reference => tactics.some(tactic => tactic.id === reference.tactic_id)));
   const provenance = references.map(reference => ({
     tactic_id: reference.tactic_id, source_id: reference.source_id, passage: normalize(reference.source_quote),
-    retained: state.blocks.some(block => block.source_id === reference.source_id && normalize(block.text).includes(normalize(reference.source_quote))),
+    retained: state.blocks.some(block => block.source_id === reference.source_id
+      && (!reference.block_id || block.id === reference.block_id)
+      && validateQuoteAgainstBlock({ block, quote: reference.source_quote }).ok),
   }));
   // Legacy tactics may identify their source by its exact ID/title rather than a reference row.
   // A concrete quote depends only on that passage; an uncited document conservatively depends on all its text.
@@ -55,7 +60,8 @@ async function facts(state: IegpState, sourceId: string) {
       const blocks = state.blocks.filter(block => block.source_id === candidate.id);
       const passage = normalize(tactic.source_quote ?? "");
       return { tactic_id: tactic.id, source_id: candidate.id, passage,
-        retained: Boolean(passage) && blocks.some(block => normalize(block.text).includes(passage)),
+        retained: blocks.some(block => (!tactic.block_id || block.id === tactic.block_id)
+          && validateQuoteAgainstBlock({ block, quote: passage }).ok),
         ...(!passage ? { uncited_source_text: blocks.map(block => normalize(block.text)).sort() } : {}),
       };
     }));
@@ -141,33 +147,48 @@ Use only supplied target IDs; identify affected relationships where present. Whe
 async function lockedCurrent(sourceId: string, version: string, expectedBasis: string) {
   // Join source review and S4 before reserving either source or target owners.
   await lockRelationships();
+  currentModelRun()?.check();
   const selected = await facts(await loadState(), sourceId);
   for (const id of selected.provenance_source_ids) await db().execute(sql`select id from sources where id = ${id} for update`);
   await lockAssessmentOwners({ source_ids: selected.provenance_source_ids,
     tactic_ids: selected.tactics.map(t => t.id), gap_ids: selected.gaps.map(g => g.id) });
   const [saved] = await db().select().from(sourceComparisons).where(eq(sourceComparisons.source_id, sourceId)).for("update");
+  currentModelRun()?.check();
   if (!saved || saved.version !== version) return null;
   const state = await loadState();
   const currentFacts = await facts(state, sourceId);
   // New references committed while acquiring owners must not introduce an unlocked evidence source.
   if (hash(currentFacts.provenance_source_ids) !== hash(selected.provenance_source_ids) || hash(currentFacts) !== expectedBasis) {
-    throw new Error("The source or plan changed during comparison. Retry against the current records.");
+    throw new TrustedApplicationError("The source or plan changed during comparison. Retry against the current records.");
   }
   return { row: saved.record, state };
 }
 async function write(row: SourceComparison): Promise<void> {
   await db().update(sourceComparisons).set({ record: row }).where(and(eq(sourceComparisons.source_id, row.source_id), eq(sourceComparisons.version, row.version)));
 }
+
+/** Each comparison checkpoint or review stays reversible until its last cancellation check. */
+function comparisonTransaction<T>(operation: () => Promise<T>): Promise<T> {
+  return withWorkspaceTransaction(async () => {
+    currentModelRun()?.check();
+    const result = await operation();
+    currentModelRun()?.check();
+    return result;
+  });
+}
+
 /** Resume saved outcomes; model calls run outside workspace transactions and never affect parse success. */
 export async function compareSource(sourceId: string, actor: Actor): Promise<void> {
   if (inWorkspaceTransaction()) throw new Error("Comparison must run after the parse transaction commits.");
+  currentModelRun()?.check();
   await ensureSchema();
   let attempt: SourceComparison | null = null;
   try {
-    attempt = await withWorkspaceTransaction(async () => {
+    attempt = await comparisonTransaction(async () => {
       await db().execute(sql`select id from sources where id = ${sourceId} for update`);
+      currentModelRun()?.check();
       const state = await loadState();
-      if (!state.sources.some(s => s.id === sourceId)) throw new Error("Comparison source not found in this plan.");
+      if (!state.sources.some(s => s.id === sourceId)) throw new TrustedApplicationError("Comparison source not found in this plan.", "not_found", 404);
       const old = state.source_comparisons?.find(row => row.source_id === sourceId);
       const basis_version = await basis(state, sourceId);
       const enabled = await aiSectionEnabled("ingestion");
@@ -181,26 +202,42 @@ export async function compareSource(sourceId: string, actor: Actor): Promise<voi
     });
     if (!attempt || attempt.status === "ai_disabled") return;
     const { version, basis_version } = attempt;
-    if (attempt.outcomes === null) {
+    let pendingOutcomes = attempt.outcomes;
+    if (pendingOutcomes === null) {
       const state = await loadState();
-      const recorder = new RunRecorder({ workspace_id: await scopedWorkspaceId() ?? "default", stage: "S1", module_id: "incoming-source-comparison", module_version: "1", actor, input: { source_id: sourceId, basis_version } }, version);
+      const recorder = new RunRecorder({ workspace_id: await scopedWorkspaceId() ?? "default", stage: "S1", module_id: SOURCE_COMPARISON_MODULE, module_version: "1", actor, input: { source_id: sourceId, basis_version } }, version);
+      currentModelRun()?.check();
       await openRun(recorder);
       let route: ResolvedRoute | null = null;
+      let result: { outcomes: ComparisonOutcome[] } | { error: unknown };
       try {
-        route = await resolveRoute("S1");
-        const complete = completionFor(route, recorder);
-        const reply = replySchema.parse(await complete({ system: SYSTEM, user: JSON.stringify(await facts(state, sourceId)), purpose: "incoming-source-comparison" }));
-        attempt.outcomes = reply.outcomes;
-        await closeRun({ recorder, status: "ok", route, output: reply, summary: "Incoming comparison provider reply received." });
+        result = await withRunningSourceComparison(recorder, async ({ assertLive, finalize }) => {
+          let reply: z.infer<typeof replySchema>;
+          try {
+            currentModelRun()?.check();
+            route = await resolveRoute("S1");
+            const complete = completionFor(route, recorder, { beforeSend: assertLive });
+            reply = replySchema.parse(await complete({ system: SYSTEM, user: JSON.stringify(await facts(state, sourceId)), purpose: "incoming-source-comparison" }));
+          } catch (error) {
+            await finalize({ status: "error", route, error: error instanceof Error ? error.message : String(error) });
+            return { error };
+          }
+          currentModelRun()?.check();
+          await finalize({ status: "ok", route, output: reply, summary: "Incoming comparison provider reply received." });
+          return reply;
+        });
       } catch (error) {
+        // A lost lock rolls back terminal writes. Close an interrupted run only
+        // if recovery has left it open. Late provider work cannot finalize this run.
         await closeRun({ recorder, status: "error", route, error: error instanceof Error ? error.message : String(error) });
         throw error;
       }
+      if ("error" in result) throw result.error;
+      pendingOutcomes = result.outcomes;
     }
-    const pendingOutcomes = attempt.outcomes;
     // Normalize and validate the entire reply under current owner locks before saving or applying it.
     // This also upgrades pre-normalization saved outcomes without calling the model on durable retry.
-    const outcomes = await withWorkspaceTransaction(async () => {
+    const outcomes = await comparisonTransaction(async () => {
       const current = await lockedCurrent(sourceId, version, basis_version);
       if (!current) return null;
       if (!(await aiSectionEnabled("ingestion"))) { await write({ ...current.row, status: "ai_disabled", updated_at: nowIso() }); return null; }
@@ -211,7 +248,7 @@ export async function compareSource(sourceId: string, actor: Actor): Promise<voi
     });
     if (!outcomes) return;
     for (const outcome of outcomes) {
-      const applied = await withWorkspaceTransaction(async () => {
+      const applied = await comparisonTransaction(async () => {
         const current = await lockedCurrent(sourceId, version, basis_version);
         if (!current) return false;
         if (!(await aiSectionEnabled("ingestion"))) { await write({ ...current.row, status: "ai_disabled", updated_at: nowIso() }); return false; }
@@ -234,21 +271,33 @@ export async function compareSource(sourceId: string, actor: Actor): Promise<voi
       });
       if (!applied) return;
     }
-    await withWorkspaceTransaction(async () => {
+    await comparisonTransaction(async () => {
       const current = await lockedCurrent(sourceId, version, basis_version);
       if (current) await write({ ...current.row, status: await aiSectionEnabled("ingestion") ? "completed" : "ai_disabled", error: null, updated_at: nowIso() });
     });
   } catch (error) {
+    // A stopped attempt stays pending with its last committed outcomes and reviews.
+    currentModelRun()?.check();
+    if (error instanceof ModelRunStop) throw error;
     if (!attempt) throw error;
     // CAS prevents an older worker's error from replacing a newer attempt or completion.
-    const [current] = await db().select().from(sourceComparisons).where(and(eq(sourceComparisons.source_id, sourceId), eq(sourceComparisons.version, attempt.version)));
-    if (current) await write({ ...current.record, outcomes: error instanceof InvalidComparisonOutcomes ? null : current.record.outcomes, status: "failed", error: error instanceof Error ? error.message : String(error), updated_at: nowIso() });
+    const { version } = attempt;
+    await comparisonTransaction(async () => {
+      const [current] = await db().select().from(sourceComparisons)
+        .where(and(eq(sourceComparisons.source_id, sourceId), eq(sourceComparisons.version, version))).for("update");
+      currentModelRun()?.check();
+      if (current) await write({ ...current.record, outcomes: error instanceof InvalidComparisonOutcomes ? null : current.record.outcomes, status: "failed", error: error instanceof Error ? error.message : String(error), updated_at: nowIso() });
+    });
   }
 }
 /** Post-commit runner used by direct S1 runs and the outer ingestion checkpoint owner. */
 export async function compareParsedSources(sourceIds: string[], actor: Actor): Promise<void> {
   for (const id of new Set(sourceIds)) {
     try { await compareSource(id, actor); }
-    catch (error) { console.error("Incoming comparison could not save its checkpoint; parsed content is retained", { source_id: id, error }); }
+    catch (error) {
+      // Parsing has already committed. An explicit comparison retry can resume this work.
+      if (error instanceof ModelRunStop) return;
+      console.error("Incoming comparison could not save its checkpoint; parsed content is retained", { source_id: id, error });
+    }
   }
 }

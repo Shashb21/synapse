@@ -1,3 +1,4 @@
+import { customerErrorMessage } from "@/modules/kernel/stage-errors";
 import { NextResponse } from "next/server";
 import "@/modules";
 import { ApiGuardError, readJsonBody } from "@/modules/auth/api-guard";
@@ -5,7 +6,6 @@ import { ownerGate } from "@/modules/auth/owner";
 import { recordAudit } from "@/modules/kernel/audit";
 import { replaceContentsOf } from "@/modules/workspaces/contents";
 import { getWorkspace, setWorkspaceDemoMode } from "@/modules/workspaces/store";
-import { forgetDemoMode } from "@/lib/demo/mode";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,16 +22,13 @@ export async function POST(request: Request) {
   try {
     const body = await readJsonBody(request);
     const workspaceId = typeof body.workspace_id === "string" ? body.workspace_id.trim() : "";
-    if (typeof body.enabled !== "boolean") return NextResponse.json({ error: "enabled must be true or false" }, { status: 400 });
+    if (typeof body.enabled !== "boolean") return NextResponse.json({ safe_error: true, error: "enabled must be true or false" }, { status: 400 });
     const workspace = workspaceId ? await getWorkspace(workspaceId) : null;
-    if (!workspace) return NextResponse.json({ error: "Choose a workspace." }, { status: 404 });
+    if (!workspace) return NextResponse.json({ safe_error: true, error: "Choose a workspace." }, { status: 404 });
     if (body.enabled) {
-      await setWorkspaceDemoMode(workspace.id, true);
-      forgetDemoMode(workspace.id);
-      await replaceContentsOf(workspace.id, "client_demo");
+      await replaceContentsOf(workspace.id, "client_demo", true);
     } else {
       await setWorkspaceDemoMode(workspace.id, false);
-      forgetDemoMode(workspace.id);
     }
     await recordAudit({
       category: "workspace",
@@ -44,7 +41,7 @@ export async function POST(request: Request) {
     });
     return NextResponse.json({ ok: true, workspace_id: workspace.id, demo_mode: body.enabled });
   } catch (error) {
-    if (error instanceof ApiGuardError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
-    return NextResponse.json({ error: error instanceof Error ? error.message : "Could not change demo mode." }, { status: 400 });
+    if (error instanceof ApiGuardError) return NextResponse.json({ safe_error: true, error: error.message, code: error.code }, { status: error.status });
+    return NextResponse.json({ safe_error: true, error: customerErrorMessage(error) }, { status: 400 });
   }
 }

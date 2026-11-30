@@ -1,15 +1,17 @@
+import { withModelRun } from "@/modules/kernel/model-run";
 import { ownerGate } from "@/modules/auth/owner";
 import { NextResponse } from "next/server";
 import { aiOffResponse, stageErrorResponse } from "@/app/api/modules/ai-off";
 import { aiEnabled } from "@/modules/kernel/ai-switch";
-import { runStage } from "@/modules";
+import "@/modules";
 import { STAGE_IDS, type StageId } from "@/modules/kernel/contracts";
 import { activeModule } from "@/modules/kernel/registry";
-import { recordEvalRun, runStageEvals } from "@/modules/kernel/evals";
+import { runOwnerDiagnostics } from "@/modules/kernel/hillclimb-loop";
 import { requestIdentity } from "@/modules/auth/request";
 import { apiErrorResponse, readJsonBody } from "@/modules/auth/api-guard";
 
 export const runtime = "nodejs";
+export const maxDuration = 300;
 export const dynamic = "force-dynamic";
 
 /**
@@ -27,7 +29,7 @@ export async function POST(request: Request) {
   }
   const stage = String(body.stage ?? "") as StageId;
   if (!STAGE_IDS.includes(stage)) {
-    return NextResponse.json({ error: `Unknown stage ${body.stage}` }, { status: 400 });
+    return NextResponse.json({ safe_error: true, error: "Choose an available AI task and try again." }, { status: 400 });
   }
   const identity = await requestIdentity(body);
   try {
@@ -37,33 +39,14 @@ export async function POST(request: Request) {
     if (aiOnly && !(await aiEnabled())) return aiOffResponse();
     if (!implementation.evals) {
       return NextResponse.json(
-        { error: `${implementation.manifest.id} does not ship an eval harness yet.` },
+        { safe_error: true, error: `${implementation.manifest.id} does not ship an eval harness yet.` },
         { status: 400 },
       );
     }
-    const { metrics, cases } = await runStageEvals(implementation, async (input) => {
-      const result = await runStage({
-        stage,
-        input: { ...(input as Record<string, unknown>), dry_run: true },
-        actor: identity.actor,
-        role: identity.role,
-      });
-      return result.output as never;
-    });
-    if (cases === 0) {
-      return NextResponse.json(
-        { error: "No gold cases are available yet. Parse a source first." },
-        { status: 400 },
-      );
-    }
-    const record = await recordEvalRun({
-      stage,
-      module_id: implementation.manifest.id,
-      module_version: implementation.manifest.version,
-      metrics,
-      note: `${cases} gold case(s)`,
-    });
-    return NextResponse.json({ ok: true, cases, metrics, passed: record.passed, eval_run_id: record.id });
+    const harness = await withModelRun(request.signal, () => runOwnerDiagnostics(implementation, identity, body.workspace_id, false));
+    const summary = harness.variants[0];
+    if (!summary) return NextResponse.json({ safe_error: true, error: harness.reason }, { status: 400 });
+    return NextResponse.json({ ok: true, ...summary, group_id: harness.group_id });
   } catch (error) {
     return stageErrorResponse(error, "Eval run failed");
   }

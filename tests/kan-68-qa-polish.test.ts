@@ -39,6 +39,23 @@ describe("KAN-68 QA polish", () => {
     expect(chart).toMatch(/hydrated \? readPalette\(\) : FALLBACK/);
   });
 
+  it("uses blue intensity for timeline priorities while keeping conflicts red", () => {
+    // SVG attributes are serialised directly for PNG export, so the literals
+    // must carry the same semantic distinction as the hydrated CSS palette.
+    expect(FALLBACK).toMatchObject({
+      high: "#0a66d6",
+      medium: "#5c98dd",
+      low: "#a8c9ef",
+      conflict: "#d70015",
+    });
+    expect(PALETTE_TOKENS).toMatchObject({
+      high: "--timeline-priority-high",
+      medium: "--timeline-priority-medium",
+      low: "--timeline-priority-low",
+      conflict: "--destructive",
+    });
+  });
+
   it("an action dialog remounts a field whose default changed instead of changing it in place", () => {
     // Base UI warns when an uncontrolled FieldControl's defaultValue changes (Type scores, then refresh).
     const dialog = src("src/components/platform/action-dialog.tsx");
@@ -94,11 +111,11 @@ describe("KAN-68 QA polish", () => {
     expect(hasSuggestedSplit("Persistence vs SoC", "Persistence beyond 12 months")).toBe(true);
     const dialog = src("src/components/split-gap-dialog.tsx");
     expect(dialog).toContain('(suggested ? "Accept split" : "Split gap")');
-    expect(dialog).toMatch(/<p role="alert" className="text-callout text-destructive">\s*\{error\}/);
+    expect(dialog).toMatch(/<p role="alert" className="text-sm text-destructive">\s*\{error\}/);
   });
 
   it("Gaps with no gaps says to add gaps first, not '0 gaps still unconfirmed'", () => {
     const workbench = src("src/components/gaps-workbench.tsx");
-    expect(workbench).toMatch(/cards\.length === 0 \? \([\s\S]*?Add gaps first/);
+    expect(workbench).toMatch(/cards\.length === 0 && !readiness\?\.liveCount \? \([\s\S]*?Add gaps first/);
   });
 });

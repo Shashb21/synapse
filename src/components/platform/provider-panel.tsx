@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useAiEnabled } from "@/components/platform/ai-status";
 import { postJson } from "@/lib/post-json";
+import { credentialFeedback } from "./ai-availability";
 
 /** What the panel knows about a provider's key: whether it is set and where from. Never its value. */
 export type ProviderKeyCardView = {
@@ -36,19 +37,41 @@ export function ProviderPanel({
   connections,
   defaults,
   canRoute,
+  routingSnapshot,
   routedTo = null,
+  routingKnown = true,
+  aiKnown = true,
+  routesAvailable = true,
+  masterEnabled,
 }: {
   connections: ProviderKeyCardView[];
-  defaults: { primary: string; alternate: string };
+  defaults: { primary: string; alternate: string; chain?: readonly string[] };
   canRoute: boolean;
+  /** Serialized persisted routing config; null when its server read failed. Excludes credentials. */
+  routingSnapshot?: string | null;
+  routesAvailable?: boolean;
+  masterEnabled?: boolean | null;
   /** The provider every stage routes to; null when stages use a mix (KAN-60). */
   routedTo?: string | null;
+  routingKnown?: boolean;
+  aiKnown?: boolean;
 }) {
-  const ai = useAiEnabled();
+  const inheritedAi = useAiEnabled();
+  const ai = masterEnabled === undefined ? inheritedAi : masterEnabled;
   const router = useRouter();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; providerId: string; snapshot: string; confirmed: boolean } | null>(null);
+  const persisted = JSON.stringify([routingKnown && routesAvailable, routedTo, routingSnapshot]);
+  // Keep immediate feedback until the saved target arrives. Once confirmed,
+  // any later routing change retires it permanently; key-only refreshes do not.
+  if (notice && notice.snapshot !== persisted) {
+    setNotice(!notice.confirmed && routingKnown && routesAvailable && routedTo === notice.providerId
+      ? { ...notice, snapshot: persisted, confirmed: true }
+      : null);
+  }
+  const metadata = connections.map(connection => ({ ...connection, id: connection.provider_id }));
+  const bulkReadiness = (id: string) => credentialFeedback({ provider_id: id, model: metadata.find(provider => provider.id === id)?.default_model ?? "", fallbacks: (defaults.chain ?? [defaults.primary, defaults.alternate]).filter(provider => provider !== id) }, metadata);
 
   async function post(body: Record<string, unknown>, key: string, done?: string) {
     setBusy(key);
@@ -58,10 +81,10 @@ export function ProviderPanel({
     const json = res.json as { error?: string };
     setBusy(null);
     if (!res.ok) {
-      setError(json.error ?? "Action failed");
+      setError(json.error ?? "We couldn’t complete this change. Check the current state before trying again.");
       return;
     }
-    if (done) setNotice(done);
+    if (done) setNotice({ text: done, providerId: String(body.provider_id), snapshot: persisted, confirmed: false });
     router.refresh();
   }
 
@@ -72,19 +95,20 @@ export function ProviderPanel({
     <section className="grid gap-3" aria-labelledby="providers">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h2 id="providers" className="text-body font-semibold text-foreground">
+          <h2 id="providers" className="text-base font-semibold text-foreground">
             LLM providers
           </h2>
           <p className="mt-1 text-callout text-muted-foreground">
             Each provider uses an API key set in the server environment (.env.local or your host&apos;s
             settings). Keys are never shown or entered here.
           </p>
-          {ai ? null : (
+          {!aiKnown || ai === null ? <p className="mt-1 text-callout text-muted-foreground">Master switch status unavailable; provider use is unknown.</p> : ai ? null : (
             <p className="mt-1 text-callout text-[var(--unknown-foreground)]" data-testid="providers-ai-off">
               AI is off, so no provider is called. Keys stay in place for when AI is turned back on.
             </p>
           )}
         </div>
+
         {canRoute ? (
           <div className="grid justify-items-end gap-1">
             <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Route every stage to">
@@ -94,43 +118,50 @@ export function ProviderPanel({
                 { connection: alternate, id: defaults.alternate, fallback: "Claude", key: "switch-alternate" },
               ].map((choice) => {
                 const label = choice.connection?.label ?? choice.fallback;
-                const active = routedTo === choice.id;
+                const active = routingKnown && routesAvailable && routedTo === choice.id;
                 return (
                   <Button
                     key={choice.key}
                     size="sm"
+                    className="min-h-11 max-w-full whitespace-normal text-left"
                     variant={active ? "default" : "outline"}
                     aria-pressed={active}
-                    disabled={busy !== null}
+                    disabled={!routingKnown || !routesAvailable || busy !== null}
                     onClick={() =>
                       void post(
                         { action: "set_default_provider", provider_id: choice.id },
                         choice.key,
-                        `Every stage now routes to ${label}.`,
+                        `Saved preferences: every stage routes to ${label}.`,
                       )
                     }
                   >
-                    {busy === choice.key ? <Loader2 className="size-3.5 animate-spin" /> : active ? <CircleCheck className="size-3.5" aria-hidden /> : null}
+                    {busy === choice.key ? <Loader2 className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden /> : active ? <CircleCheck className="size-3.5" aria-hidden /> : null}
                     {label}
                   </Button>
                 );
               })}
             </div>
             <p className="text-caption text-muted-foreground" data-testid="providers-routed-to">
-              {routedTo
+              {!routingKnown ? "Routing configuration unavailable." : !routesAvailable ? "Saved routes unavailable. Retry configuration before replacing every route." : routedTo
                 ? `Every stage routes to ${connections.find((connection) => connection.provider_id === routedTo)?.label ?? routedTo}.`
                 : "Stages use a mix of providers. See Routing below."}
             </p>
+            <p className="max-w-xl text-caption text-muted-foreground" data-testid="bulk-credential-readiness">
+              Key presence only; provider access, quota and connectivity are unverified. You can save routes for later.
+            </p>
+            <ul className="max-w-xl space-y-1 text-caption text-muted-foreground" aria-label="Bulk route credential readiness">
+              {[primary, alternate].filter(connection => connection !== undefined).map(connection => <li key={connection.provider_id}>{connection.label}: {bulkReadiness(connection.provider_id)}</li>)}
+            </ul>
           </div>
         ) : null}
       </div>
 
       {notice ? (
         <p role="status" className="text-callout text-[var(--known-foreground)]">
-          {notice}
+          {notice.text} {bulkReadiness(notice.providerId)}
         </p>
       ) : null}
-      {error ? <p className="text-callout text-destructive">{error}</p> : null}
+      {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
 
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
         {connections.map((connection) => {
@@ -147,9 +178,9 @@ export function ProviderPanel({
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h3 className="truncate text-callout font-semibold text-foreground">{connection.label}</h3>
-                    {routedTo === connection.provider_id ? (
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <h3 className="break-words text-sm font-semibold text-foreground">{connection.label}</h3>
+                    {routingKnown && routesAvailable && routedTo === connection.provider_id ? (
                       <Badge className="text-caption" data-testid="provider-routing-every-stage">
                         Routing every stage
                       </Badge>
@@ -164,7 +195,6 @@ export function ProviderPanel({
                       </Badge>
                     ) : null}
                   </div>
-                  <p className="mt-1 text-caption leading-4 text-muted-foreground">{connection.summary}</p>
                 </div>
                 <Icon
                   className={cn(
@@ -175,33 +205,17 @@ export function ProviderPanel({
                 />
               </div>
 
-              <dl className="grid gap-1 text-caption text-muted-foreground">
-                <div className="flex justify-between gap-2">
-                  <dt>Status</dt>
-                  <dd
-                    className={configured ? "text-foreground" : "text-[var(--unknown-foreground)]"}
-                    data-testid="provider-key-status"
-                  >
-                    {STATUS_COPY[connection.status]}
-                  </dd>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <dt>Default model</dt>
-                  <dd className="truncate text-foreground">{connection.default_model}</dd>
-                </div>
-                <div className="flex justify-between gap-2">
-                  <dt>Credential</dt>
-                  <dd className="truncate text-foreground" data-testid="provider-key-env">
-                    {connection.key_env ? (
-                      <>
-                        <code className="font-mono">{connection.key_env}</code> (server environment)
-                      </>
-                    ) : (
-                      "none needed"
-                    )}
-                  </dd>
-                </div>
-              </dl>
+              <p className={cn("text-sm", configured ? "text-foreground" : "text-[var(--unknown-foreground)]")} data-testid="provider-key-status">
+                {STATUS_COPY[connection.status]}
+              </p>
+              <details className="min-w-0 text-sm text-muted-foreground">
+                <summary className="w-fit max-w-full cursor-pointer break-words rounded-sm text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Setup instructions</summary>
+                <p className="mt-2 break-words leading-relaxed">{connection.summary}</p>
+                <dl className="mt-2 grid gap-2 break-words">
+                  <div><dt className="font-medium text-foreground">Default model</dt><dd className="min-w-0 break-all">{connection.default_model}</dd></div>
+                  <div><dt className="font-medium text-foreground">Credential</dt><dd className="min-w-0 break-all" data-testid="provider-key-env">{connection.key_env ? <><code className="font-mono">{connection.key_env}</code> (server environment)</> : "none needed"}</dd></div>
+                </dl>
+              </details>
             </article>
           );
         })}

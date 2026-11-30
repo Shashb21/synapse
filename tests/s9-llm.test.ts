@@ -7,7 +7,7 @@ import { wipePlatform } from "@/modules/kernel/db";
 import type { ModuleContext, ResolvedRoute } from "@/modules/kernel/contracts";
 import { NoRouteError } from "@/modules/llm/provider";
 import { displayedGapStatus, isLiveGap } from "@/lib/iegp/engine";
-import { createGap, createProposedTactic, loadState, resetDemoSetup } from "@/lib/iegp/store";
+import { createGap, createProposedTactic, loadState, resetDemoSetup, validateGap } from "@/lib/iegp/store";
 import { validatePlacement } from "@/modules/stages/s8-prioritization/module";
 import { ideationModule } from "@/modules/stages/s9-ideation/module";
 
@@ -19,7 +19,7 @@ import { ideationModule } from "@/modules/stages/s9-ideation/module";
 
 const ACTOR = { name: "LLM Test", function: "medical_affairs" as const };
 
-type Call = { purpose: string; body: Record<string, unknown> };
+type Call = { purpose: string; system: string; body: Record<string, unknown> };
 type Script = (call: Call) => unknown;
 
 function route(connected: boolean): ResolvedRoute {
@@ -37,7 +37,7 @@ function route(connected: boolean): ResolvedRoute {
   };
 }
 
-function context(script: Script, connected = true): { ctx: ModuleContext; calls: Call[] } {
+function context(script: Script, connected = true, adaptProposer = true): { ctx: ModuleContext; calls: Call[] } {
   const calls: Call[] = [];
   const ctx: ModuleContext = {
     ai: true,
@@ -46,15 +46,15 @@ function context(script: Script, connected = true): { ctx: ModuleContext; calls:
     role: "medical_affairs",
     route: route(connected),
     run: { id: "test", step: async (_name, fn) => fn(), note: () => {}, steps: () => [] },
-    complete: async ({ purpose, user }) => {
-      const call = { purpose, body: JSON.parse(user) as Record<string, unknown> };
+    complete: async ({ purpose, system, user }) => {
+      const call = { purpose, system, body: JSON.parse(user) as Record<string, unknown> };
       calls.push(call);
       const reply = await script(call);
       // A model answers the gaps it was asked about: the proposer asks one gap at a time (KAN-148).
-      if (purpose === "ideation-proposer" && reply && Array.isArray((reply as { tactics?: unknown }).tactics)) {
-        const asked = new Set(gapsOf(call).map((gap) => gap.id));
-        const tactics = (reply as { tactics: { gap_id?: string }[] }).tactics;
-        return { ...reply, tactics: tactics.filter((row) => !row.gap_id || asked.has(row.gap_id)) };
+      if (adaptProposer && purpose === "ideation-proposer" && reply && Array.isArray((reply as { tactics?: unknown }).tactics)) {
+        const [gap] = gapsOf(call);
+        const tactics = (reply as { tactics: { id?: string; gap_id?: string }[] }).tactics.filter(row => !row.gap_id || gap?.id === row.gap_id);
+        return { ...reply, tactics: tactics.map((row, index) => ({ ...row, id: row.id ?? gap?.proposal_slots?.[index] })) };
       }
       return reply;
     },
@@ -62,9 +62,20 @@ function context(script: Script, connected = true): { ctx: ModuleContext; calls:
   return { ctx, calls };
 }
 
-type PromptGap = { id: string; revise?: { id: string; objection: string }[]; problems?: string[] };
+type PromptGap = { id: string; proposal_slots?: string[]; revise?: { id: string; objection: string }[]; problems?: string[] };
 type PromptTactic = { id: string; gap_id: string; name: string };
-type JudgeGap = { id: string; problem?: string; candidates: { id: string; name: string }[] };
+type JudgeGap = {
+  id: string;
+  problem?: string;
+  outcome_requested?: boolean;
+  candidates: { id: string; name: string }[];
+  completed_candidates?: {
+    id: string;
+    name: string;
+    recommendation: { deadline: { status: string; explanation: string } };
+    decision: { verdict: string; rank: number | null; reason: string };
+  }[];
+};
 
 const gapsOf = (call: Call) => call.body.gaps as PromptGap[];
 const tacticsOf = (call: Call) => call.body.tactics as PromptTactic[];
@@ -84,6 +95,15 @@ function tactic(gap_id: string, name: string, overrides: Record<string, unknown>
     evidence_question: `Question for ${name}`,
     rationale: `Why ${name}`,
     comparative_rationale: "New study adds data unavailable from existing scope; more time/cost but credible quality and feasibility",
+    contract_version: 2,
+    recommendation: {
+      remaining_need: "The supplied gap remains unresolved by the recorded evidence.",
+      incremental_contribution: "Assess the proposed design's additional evidence against confirmed requirements.",
+      alternatives_rationale: "Review existing output and added analysis before commissioning this separate activity.",
+      feasibility: { status: "unknown", required_checks: ["Confirm required data, design compatibility and available resources before proceeding."] },
+      coverage_discrepancy: null,
+      deadline: { status: "unknown", explanation: "Compare the proposed evidence availability with the objective evidence deadline." },
+    },
     population: "Adults on therapy",
     comparator: "Standard of care",
     outcomes: "OS",
@@ -105,6 +125,7 @@ const keepAll = (call: Call) => ({
 const judgeFirst = (call: Call, take: number) => ({
   gaps: judgeGapsOf(call).map((gap) => ({
     gap_id: gap.id,
+    outcome: { status: "options", explanation: "Candidates were reviewed for this need." },
     decisions: gap.candidates.map((candidate, index) => ({
       id: candidate.id,
       references: support(gap.id),
@@ -153,6 +174,9 @@ describe("S9 on the model path", () => {
       .map((gap) => gap.id)
       .slice(0, 2);
     expect(ids).toHaveLength(2);
+    for (const gap_id of ids) {
+      await validateGap({ gap_id, actor_name: ACTOR.name, actor_function: ACTOR.function, note: "Confirm the evidence assessment" });
+    }
     for (const gap_id of ids) await validatePlacement({ ...await priorityDecision(gap_id, "Blocks dossier"),gap_id,band:"high",rationale:"Blocks dossier",actor:ACTOR});
     libraryId = state.tactics[0]!.id;
   }, 60_000);
@@ -227,6 +251,7 @@ describe("S9 on the model path", () => {
       return {
         gaps: judgeGapsOf(call).map((gap) => ({
           gap_id: gap.id,
+          outcome: { status: "options", explanation: "Candidates were reviewed for this need." },
           decisions: gap.candidates.map((candidate) => ({
             id: candidate.id,
       references: support(gap.id),
@@ -254,12 +279,21 @@ describe("S9 on the model path", () => {
     const revision = calls.find((call) => call.purpose === "ideation-proposer" && gapsOf(call).some((gap) => gap.revise?.length))!;
     expect(gapsOf(revision).map((gap) => gap.id)).toEqual([a]);
     expect(gapsOf(revision)[0]!.revise![0]!.objection).toBe("comparator should be physician's choice");
+    expect(gapsOf(revision)[0]!.proposal_slots).toBeUndefined();
+    expect(revision.system).toMatch(/carries revise requests, answer each one/);
+    expect(revision.system).toMatch(/"duration_months":[1-9]\d*/);
+    expect(revision.system).toMatch(/When neither proposal_slots nor revise ids are supplied, return an empty tactics list/);
 
-    expect(output.proposals.map((row) => row.name)).toEqual(["A1 revised", "B2"]);
-    const [first, second] = output.proposals as [(typeof output.proposals)[0], (typeof output.proposals)[0]];
-    expect(first.design).toMatchObject({ comparator: "Physician's choice", duration_months: 18, readout_lag_months: 4, timing_rationale: "Timing for A1 revised" });
-    expect(first).toMatchObject({ score: 88, rank: 1, judge_note: "judge on A1 revised" });
-    expect(second).toMatchObject({ type: "itc", design: { duration_months: 11, readout_lag_months: 0 } });
+    expect(output.proposals.map((row) => row.name).sort()).toEqual(["A1 revised", "B2"]);
+    const revised = output.proposals.find((row) => row.name === "A1 revised");
+    expect(revised).toMatchObject({
+      gap_id: a,
+      design: { comparator: "Physician's choice", duration_months: 18, readout_lag_months: 4, timing_rationale: "Timing for A1 revised" },
+      score: 88,
+      rank: 1,
+      judge_note: "judge on A1 revised",
+    });
+    expect(output.proposals.find((row) => row.name === "B2")).toMatchObject({ gap_id: b, type: "itc", design: { duration_months: 11, readout_lag_months: 0 } });
     expect(output.rejected.map((row) => row.name)).toEqual(["B1"]);
     expect(output.rejected[0]).toMatchObject({ judge_note: "judge on B1", rank: null, score: 30 });
   });
@@ -285,13 +319,14 @@ describe("S9 on the model path", () => {
     const {sharedDb}=await import("@/modules/kernel/db"); const {sql}=await import("drizzle-orm");
     const target=await createProposedTactic({name:"Completed baseline trial",type:"phase3_trial",description:"Existing data",evidence_question:"Overall safety",population:"Adults",intervention:"Asset",comparator:"SOC",outcomes:"AE",owner:ACTOR.name,function:ACTOR.function,residual_ids:[],status:"completed",actor_name:ACTOR.name,actor_function:ACTOR.function});
     const scope={name:"Elderly analysis",evidence_question:"Safety in 75+?",population:"Age 75+",outcomes:"AESI",geography:"",data_cut:"Locked data",analysis:"Post-hoc subgroup",instrument:"",study_design:"Retrospective analysis",gap_coverage:"Elderly safety",cost_effort:"Two analyst months",timing:"3 months",feasibility_risks:"Small sample",post_hoc:true,prospective_enrolment:false,protocol_amendment:false,start_date:null,evidence_available:null};
-    const script:Script=call=>call.purpose === "ideation-proposer" ? {tactics:gapsOf(call).map(g=>tactic(g.id,"Baseline expansion",{proposal_kind:"expansion",target_tactic_id:target,expansion_scope:scope}))} : call.purpose === "ideation-critic" ? keepAll(call) : judgeFirst(call,1);
+    const script:Script=call=>call.purpose === "ideation-proposer" ? {tactics:gapsOf(call).map(g=>tactic(g.id,"Baseline expansion",{proposal_kind:"expansion",target_tactic_id:target,expansion_scope:scope}))} : call.purpose === "ideation-critic" ? keepAll(call) : {gaps:judgeFirst(call,1).gaps.map(gap=>({...gap,outcome:{status:"options",explanation:"Candidate expansion available for review."}}))};
     const recorder=new RunRecorder({workspace_id:"default",stage:"S9",module_id:ideationModule.manifest.id,module_version:ideationModule.manifest.version,actor:ACTOR,input:{gap_ids:ids}});
     await openRun(recorder); const {ctx}=context(script); ctx.run=recorder;
     const generated=await ideationModule.run({...input(),dry_run:false},ctx); await closeRun({recorder,status:"ok",output:generated.output,route:ctx.route});
     const p=(await listIdeationProposals()).find(p=>p.target_tactic_id===target && p.gap_id===ids[0])!;
     await decideIdeationProposal({id:p.id,decision:"reject",rationale:"Feasibility pending",actor:ACTOR});
     const rerun=await ideationModule.run(input(),context(script).ctx); expect(rerun.output.proposals.some(p=>p.gap_id===ids[0])).toBe(false);
+    expect(rerun.output.gap_outcomes.find(gap=>gap.gap_id===ids[0])).toMatchObject({status:"no_credible_option",explanation:expect.stringContaining("unresolved")});
     await restoreIdeationProposal({id:p.id,rationale:"New feasibility information",actor:ACTOR});
     const restored=await ideationModule.run(input(),context(script).ctx); expect(restored.output.proposals.some(p=>p.gap_id===ids[0])).toBe(true);
     const editedScope={...scope,cost_effort:"One analyst month"};
@@ -422,7 +457,7 @@ describe("S9 on the model path", () => {
       if (call.purpose === "ideation-proposer") return proposer();
       if (call.purpose === "ideation-critic") return keepAll(call);
       judgeCalls += 1;
-      return judgeFirst(call, judgeCalls === 1 ? 3 : 2);
+      return judgeFirst(call, judgeCalls === 1 ? 3 : 0);
     });
 
     const { output } = await ideationModule.run(input(2), ctx);
@@ -440,6 +475,242 @@ describe("S9 on the model path", () => {
       return judgeFirst(call, 3);
     });
     await expect(ideationModule.run(input(2), always.ctx)).rejects.toThrow(/did not return a complete judgement/);
+  });
+
+  it("preserves valid sibling rows while repairing only invalid proposals, reviews and judgements", async () => {
+    const gapId = ids[0]!;
+    let propose = 0;
+    let critic = 0;
+    let judge = 0;
+    const { ctx, calls } = context(call => {
+      if (call.purpose === "ideation-proposer") {
+        const gap = gapsOf(call)[0]!;
+        const slots = gap.proposal_slots ?? [`${gapId}:proposal:1`, `${gapId}:proposal:2`];
+        propose++;
+        if (propose > 1) return { tactics: [tactic(gapId, "Repaired", { id: slots.at(-1) })] };
+        return { tactics: [
+          tactic(gapId, "Preserved", { id: slots[0] }),
+          tactic(gapId, "Invalid", { id: slots[1], references: support(ids[1]!) }),
+        ] };
+      }
+      if (call.purpose === "ideation-critic") {
+        const answer = keepAll(call);
+        if (++critic > 1) return answer;
+        return { reviews: [answer.reviews[0], answer.reviews[1], answer.reviews[1]] };
+      }
+      const answer = judgeFirst(call, 1);
+      if (++judge > 1) {
+        return { gaps: answer.gaps.map(gap => ({ ...gap, decisions: gap.decisions.map(row => ({ ...row, verdict: "reject", rank: null })) })) };
+      }
+      return { gaps: answer.gaps.map(gap => ({ ...gap, decisions: gap.decisions.slice(0, 1) })) };
+    });
+    const request = { ...input(2), gap_ids: [gapId] };
+    ctx.replay = { evaluation: true, input: request, facts: await ideationModule.freeze!(request), module_id: ideationModule.manifest.id, module_version: ideationModule.manifest.version, prompt_version: "base" };
+
+    const { output } = await ideationModule.run(request, ctx);
+
+    const proposer = calls.filter(call => call.purpose === "ideation-proposer");
+    expect(gapsOf(proposer[1]!)[0]!.proposal_slots).toEqual([`${gapId}:proposal:2`]);
+    expect(tacticsOf(calls.filter(call => call.purpose === "ideation-critic")[1]!).map(row => row.name)).toEqual(["Repaired"]);
+    expect(judgeGapsOf(calls.filter(call => call.purpose === "ideation-judge")[1]!)[0]!.candidates.map(row => row.name)).toEqual(["Repaired"]);
+    expect(output.proposals.map(row => row.name)).toEqual(["Preserved"]);
+    expect(output.rejected.map(row => row.name)).toEqual(["Repaired"]);
+  });
+
+  it("preserves a deadline outcome across partial retries when the final candidates are withdrawn", async () => {
+    const [gapId, otherId] = ids as [string, string];
+    const deadline = { gap_id: gapId, status: "no_timely_option", explanation: "Claims and registry readouts both fall after the evidence deadline." };
+    const otherOutcome = { gap_id: otherId, status: "no_credible_option", explanation: "No design can answer the separate comparative question." };
+    const { ctx, calls } = context(call => {
+      if (call.purpose === "ideation-critic") {
+        return { reviews: keepAll(call).reviews.map(row => ({ ...row, verdict: "revise", note: "The proposed readout misses the evidence deadline." })) };
+      }
+      if (call.purpose === "ideation-judge") return judgeFirst(call, 1);
+      const [gap] = gapsOf(call);
+      if (!gap!.revise?.length) {
+        if (gap!.id === otherId) return { tactics: [], gap_outcomes: [otherOutcome] };
+        return { tactics: [tactic(gapId, "Late claims study"), tactic(gapId, "Late registry")] };
+      }
+      const withdrawal = { id: gap!.revise[0]!.id, gap_id: gapId, withdraw: true, withdraw_reason: "Readout cannot move before the deadline." };
+      return gap!.revise.length === 2
+        ? { tactics: [withdrawal], gap_outcomes: [deadline] }
+        : { tactics: [withdrawal], gap_outcomes: [
+          { ...deadline, explanation: "Conflicting explanation supplied during the tactic repair." },
+          { ...deadline, gap_id: otherId, explanation: "Unrequested change to another gap." },
+        ] };
+    });
+
+    const { output } = await ideationModule.run(input(2), ctx);
+
+    const revisions = calls.filter(call => call.purpose === "ideation-proposer" && gapsOf(call)[0]!.revise?.length);
+    expect(revisions.map(call => gapsOf(call)[0]!.revise!.map(row => row.id))).toEqual([
+      [`${gapId}:proposal:1`, `${gapId}:proposal:2`],
+      [`${gapId}:proposal:2`],
+    ]);
+    expect(calls.some(call => call.purpose === "ideation-judge")).toBe(false);
+    expect(output.proposals).toEqual([]);
+    expect(output.gap_outcomes).toEqual(expect.arrayContaining([deadline, otherOutcome]));
+  });
+
+  it("ignores an outcome for a different gap when accepting the final withdrawal", async () => {
+    const [gapId, otherId] = ids as [string, string];
+    const { ctx, calls } = context(call => {
+      if (call.purpose === "ideation-critic") {
+        return { reviews: keepAll(call).reviews.map(row => ({ ...row, verdict: "revise", note: "Validate the comparator data availability." })) };
+      }
+      if (call.purpose === "ideation-judge") return judgeFirst(call, 1);
+      const [gap] = gapsOf(call);
+      if (!gap!.revise?.length) return { tactics: [tactic(gap!.id, "Feasibility study")] };
+      return {
+        tactics: [{ id: gap!.revise[0]!.id, gap_id: gap!.id, withdraw: true, withdraw_reason: "No matching comparator records are available." }],
+        gap_outcomes: gap!.id === gapId
+          ? [{ gap_id: otherId, status: "no_timely_option", explanation: "Unrequested deadline judgement for a different gap." }]
+          : [],
+      };
+    });
+
+    const { output } = await ideationModule.run(input(), ctx);
+
+    const revisions = calls.filter(call => call.purpose === "ideation-proposer" && gapsOf(call)[0]!.revise?.length);
+    expect(revisions).toHaveLength(2);
+    expect(revisions[0]!.body.exchange).toBe(revisions[1]!.body.exchange);
+    expect(revisions.map(call => gapsOf(call).map(gap => gap.id))).toEqual(expect.arrayContaining([[gapId], [otherId]]));
+    expect(output.proposals).toEqual([]);
+    expect(output.gap_outcomes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ gap_id: gapId, status: "no_credible_option" }),
+      expect.objectContaining({ gap_id: otherId, status: "no_credible_option" }),
+    ]));
+  });
+
+  it.each(["candidate decision", "gap outcome"])("includes completed decisions when repairing a missing %s", async (missing) => {
+    const gapId = ids[0]!;
+    const conditional = "The deadline can be met if claims access is confirmed by March.";
+    let firstJudgeCall = true;
+    const { ctx, calls } = context(call => {
+      if (call.purpose === "ideation-proposer") {
+        const existing = tactic(gapId, "Conditional claims analysis");
+        const late = tactic(gapId, "Late registry");
+        return { tactics: [
+          { ...existing, recommendation: { ...existing.recommendation, deadline: { status: "conditional", explanation: conditional } } },
+          { ...late, recommendation: { ...late.recommendation, deadline: { status: "late", explanation: "The registry readout is after the deadline." } } },
+        ] };
+      }
+      if (call.purpose === "ideation-critic") return keepAll(call);
+
+      if (firstJudgeCall) {
+        firstJudgeCall = false;
+        const [answer] = judgeFirst(call, 1).gaps;
+        return { gaps: [{
+          ...answer,
+          decisions: missing === "candidate decision" ? answer!.decisions.slice(0, 1) : answer!.decisions,
+          outcome: missing === "gap outcome" ? undefined : answer!.outcome,
+        }] };
+      }
+
+      const [gap] = judgeGapsOf(call);
+      const [answer] = judgeFirst(call, 0).gaps;
+      const completed = gap?.completed_candidates?.find(candidate =>
+        candidate.decision.verdict === "accept" && candidate.recommendation.deadline.status === "conditional");
+      return { gaps: [{
+        ...answer,
+        outcome: completed
+          ? { status: "options", explanation: completed.recommendation.deadline.explanation }
+          : { status: "no_timely_option", explanation: "The visible options do not meet the deadline." },
+      }] };
+    });
+
+    const { output } = await ideationModule.run({ ...input(2), gap_ids: [gapId] }, ctx);
+
+    const judgeCalls = calls.filter(call => call.purpose === "ideation-judge");
+    expect(judgeCalls).toHaveLength(2);
+    const [firstGap] = judgeGapsOf(judgeCalls[0]!);
+    const [repair] = judgeGapsOf(judgeCalls[1]!);
+    expect(repair?.outcome_requested).toBe(true);
+    expect(repair?.candidates.map(row => row.name)).toEqual(missing === "candidate decision" ? ["Late registry"] : []);
+    expect(repair?.completed_candidates).toHaveLength(missing === "candidate decision" ? 1 : 2);
+    expect(repair?.completed_candidates?.[0]).toMatchObject({
+      id: firstGap?.candidates[0]?.id,
+      name: "Conditional claims analysis",
+      recommendation: { deadline: { status: "conditional", explanation: conditional } },
+      decision: { verdict: "accept", rank: 1, reason: "judge on Conditional claims analysis" },
+    });
+    expect(output.proposals.map(row => row.name)).toEqual(["Conditional claims analysis"]);
+    expect(output.rejected.map(row => row.name)).toEqual(["Late registry"]);
+    expect(output.gap_outcomes).toEqual([{ gap_id: gapId, status: "options", explanation: conditional }]);
+  });
+
+  it.each([
+    ["a missing id", (gapId: string) => tactic(gapId, "Missing id"), /missing id/i],
+    ["a foreign id", (gapId: string) => tactic(gapId, "Foreign id", { id: "unrequested-slot" }), /unrequested.slot|not requested/i],
+    ["a null row", () => null, /missing id|invalid.*row/i],
+  ] as const)("repairs %s without resending the valid proposal", async (_case, invalidRow, problem) => {
+    const gapId = ids[0]!;
+    let proposals = 0;
+    const { ctx, calls } = context(call => {
+      if (call.purpose === "ideation-proposer") {
+        const slots = gapsOf(call)[0]!.proposal_slots!;
+        if (++proposals > 1) return { tactics: [tactic(gapId, "Repaired", { id: slots[0] })] };
+        return { tactics: [tactic(gapId, "Preserved", { id: slots[0] }), invalidRow(gapId)] };
+      }
+      return call.purpose === "ideation-critic" ? keepAll(call) : judgeFirst(call, 2);
+    }, true, false);
+    const { output } = await ideationModule.run({ ...input(2), gap_ids: [gapId] }, ctx);
+    const retry = calls.filter(call => call.purpose === "ideation-proposer")[1];
+    expect(retry && gapsOf(retry)[0]).toMatchObject({
+      proposal_slots: [`${gapId}:proposal:2`],
+      problems: [expect.stringMatching(problem)],
+    });
+    expect(output.proposals.map(row => row.name)).toEqual(["Preserved", "Repaired"]);
+  });
+
+  it("repairs a malformed outcome separately from an accepted proposal slot", async () => {
+    const gapId = ids[0]!;
+    let proposals = 0;
+    const { ctx, calls } = context(call => {
+      if (call.purpose === "ideation-proposer") {
+        const slots = gapsOf(call)[0]!.proposal_slots!;
+        if (++proposals === 1) return { tactics: [tactic(gapId, "Preserved", { id: slots[0] })], gap_outcomes: [{ gap_id: gapId, status: "invented" }] };
+        return { tactics: [], gap_outcomes: [{ gap_id: gapId, status: "options", explanation: "One design can address the remaining question." }] };
+      }
+      return call.purpose === "ideation-critic" ? keepAll(call) : judgeFirst(call, 1);
+    }, true, false);
+    const { output } = await ideationModule.run({ ...input(1), gap_ids: [gapId] }, ctx);
+    const retry = calls.filter(call => call.purpose === "ideation-proposer")[1];
+    expect(retry && gapsOf(retry)[0]).toMatchObject({
+      proposal_slots: [], outcome_requested: true, problems: [expect.stringMatching(/outcome/i)],
+    });
+    expect(output.proposals.map(row => row.name)).toEqual(["Preserved"]);
+  });
+
+  it("repairs an invalid tactics envelope even when a valid gap outcome is present", async () => {
+    const gapId = ids[0]!;
+    const outcome = { gap_id: gapId, status: "no_credible_option", explanation: "No supplied design can answer the required comparison." };
+    let proposals = 0;
+    const { ctx, calls } = context(call => {
+      if (call.purpose === "ideation-proposer") {
+        if (++proposals === 1) return { tactics: null, gap_outcomes: [outcome] };
+        return { tactics: [] };
+      }
+      return { gaps: [{ gap_id: gapId, outcome, decisions: [] }] };
+    }, true, false);
+    const { output } = await ideationModule.run({ ...input(1), gap_ids: [gapId] }, ctx);
+    const retry = calls.filter(call => call.purpose === "ideation-proposer")[1];
+    expect(retry && gapsOf(retry)[0]).toMatchObject({ problems: [expect.stringMatching(/tactics.*list/i)] });
+    expect(output.proposals).toEqual([]);
+    expect(output.gap_outcomes).toEqual([outcome]);
+  });
+
+  it("fails visibly when a malformed sibling cannot be repaired", async () => {
+    const gapId = ids[0]!;
+    const { ctx, calls } = context(call => {
+      if (call.purpose !== "ideation-proposer") return call.purpose === "ideation-critic" ? keepAll(call) : judgeFirst(call, 1);
+      const slots = gapsOf(call)[0]!.proposal_slots!;
+      return { tactics: slots.includes(`${gapId}:proposal:1`) ? [tactic(gapId, "Preserved", { id: slots[0] }), null] : [null] };
+    }, true, false);
+    await expect(ideationModule.run({ ...input(1), gap_ids: [gapId] }, ctx)).rejects.toThrow(/missing id/i);
+    const repairs = calls.filter(call => call.purpose === "ideation-proposer").slice(1);
+    expect(repairs.length).toBeGreaterThan(0);
+    for (const repair of repairs) expect(gapsOf(repair)[0]!.proposal_slots).toEqual([`${gapId}:proposal:2`]);
   });
 
   it("fails the run when the model critic never reviews a tactic", async () => {
@@ -473,6 +744,62 @@ describe("S9 on the model path", () => {
     expect(calls.filter((call) => call.purpose === "ideation-critic").length).toBe(4);
     expect(output.proposals).toHaveLength(2);
   });
+  it("persists reuse recommendation evidence and no-option run outcomes without changing recorded coverage", async () => {
+    // Arrange: use the recorded accepted design unchanged, with explicit unresolved checks.
+    const { RunRecorder, openRun, closeRun } = await import("@/modules/kernel/observability");
+    const { db } = await import("@/modules/kernel/db");
+    const { ideationProposals, moduleRuns } = await import("@/modules/kernel/schema");
+    const { eq } = await import("drizzle-orm");
+    const state = await loadState();
+    const target = state.tactics.find(row => row.id === libraryId)!;
+    const recommendation = {
+      remaining_need: "Recorded partial coverage still needs human review.",
+      incremental_contribution: "Review the unchanged planned output against this gap without additional work.",
+      alternatives_rationale: "Check existing relevant output before adding analysis or commissioning a separate study.",
+      feasibility: { status: "conditional", required_checks: ["Confirm output availability and assess recorded coverage against the gap requirements."] },
+      coverage_discrepancy: "Potential relevance requires review; existing S4 assessments remain authoritative.",
+      deadline: { status: "unknown", explanation: "Output availability against the evidence deadline needs confirmation." },
+    };
+    const generationInput = { ...input(1), gap_ids: [ids[0]!], dry_run: false };
+    const persistedRun = async (noOption: boolean) => {
+      const recorder = new RunRecorder({ workspace_id: "default", stage: "S9", module_id: ideationModule.manifest.id, module_version: ideationModule.manifest.version, actor: ACTOR, input: generationInput });
+      await openRun(recorder);
+      const { ctx } = context(call => {
+        if (call.purpose !== "ideation-proposer") return call.purpose === "ideation-critic" ? keepAll(call) : judgeFirst(call, 1);
+        if (noOption) return { tactics: [], gap_outcomes: [{ gap_id: ids[0]!, status: "no_credible_option", explanation: "The available designs cannot answer the required comparison; confirm compatible comparator data first." }] };
+        return { tactics: gapsOf(call).map(gap => tactic(gap.id, "Review unchanged recorded output", {
+          id: `${gap.id}:proposal:1`, contract_version: 2, proposal_kind: "reuse", target_tactic_id: target.id,
+          type: target.type, evidence_question: target.evidence_question, population: target.population,
+          comparator: target.comparator, outcomes: target.outcomes, data_source: target.data_source, study_design: target.study_design,
+          recommendation,
+        })) };
+      });
+      ctx.run = recorder;
+      ctx.replay = { evaluation: false, input: generationInput, facts: await ideationModule.freeze!(generationInput), module_id: ideationModule.manifest.id, module_version: ideationModule.manifest.version, prompt_version: "base" };
+      const result = await ideationModule.run(generationInput, ctx);
+      await closeRun({ recorder, status: "ok", output: result.output, route: ctx.route });
+      return { recorder, result };
+    };
+
+    // Act: exercise generation and the actual run recorder for both result shapes.
+    const reuse = await persistedRun(false);
+    const noOption = await persistedRun(true);
+
+    // Assert: proposal and immutable baseline retain evidence; no-row outcomes live in run output.
+    const proposals = await db().select().from(ideationProposals);
+    const row = proposals.find(row => (row.design as {run_id?: string}).run_id === reuse.recorder.id)!;
+    expect(row.proposal_kind).toBe("reuse");
+    expect(row.target_tactic_id).toBe(target.id);
+    const basis = reuse.result.output.proposals[0]!.supporting_context_basis;
+    expect(basis).toMatch(/^[a-f0-9]{64}$/);
+    expect(row.design).toMatchObject({ recommendation, supporting_context_basis: basis, original_ai: { proposal_kind: "reuse", target_tactic_id: target.id, recommendation, supporting_context_basis: basis } });
+    const run = (await db().select().from(moduleRuns).where(eq(moduleRuns.id, noOption.recorder.id)))[0]!;
+    expect(run.output).toMatchObject({ proposals: [], gap_outcomes: [{ gap_id: ids[0], status: "no_credible_option", explanation: expect.stringContaining("compatible comparator data") }] });
+    const after = await loadState();
+    expect(after.coverages).toEqual(state.coverages);
+    expect(after.tactics).toEqual(state.tactics);
+  });
+
   it.each(["unchanged", "saved-edit", "inline-edit", "comparison-edit", "missing-comparison", "legacy-missing-comparison"])("retains creation-time AI baseline through the real S9 API flow: %s", async (flow) => {
     const { RunRecorder, openRun, closeRun } = await import("@/modules/kernel/observability");
     const { db, sharedDb } = await import("@/modules/kernel/db");
@@ -489,7 +816,10 @@ describe("S9 on the model path", () => {
     await closeRun({ recorder, status: "ok", output: result.output, route: ctx.route });
     const rows = await db().select().from(ideationProposals);
     const row = rows.find(row => (row.design as { run_id?: string }).run_id === recorder.id)!;
-    const original = { proposal_kind: row.proposal_kind, comparative_rationale: row.comparative_rationale, name: row.name, type: row.type, evidence_question: row.evidence_question, rationale: row.rationale, design: (row.design as { original_ai: { design: unknown } }).original_ai.design };
+    const originalAi = (row.design as { original_ai: { design: unknown; recommendation?: unknown; supporting_context_basis?: unknown } }).original_ai;
+    // The immutable creation baseline includes the reasoning that informed the
+    // original recommendation, not only the tactic design fields.
+    const original = { proposal_kind: row.proposal_kind, comparative_rationale: row.comparative_rationale, name: row.name, type: row.type, evidence_question: row.evidence_question, rationale: row.rationale, design: originalAi.design, recommendation: originalAi.recommendation, supporting_context_basis: originalAi.supporting_context_basis };
     const slot = (row.design as { slot_id: string }).slot_id;
     expect(slot).toBe(`${row.gap_id}:proposal:1`);
     if (flow.includes("missing-comparison")) {
@@ -521,7 +851,7 @@ describe("S9 on the model path", () => {
     expect(examples[0].outcome).toBe(flow === "unchanged" ? "accepted" : "edited");
     expect(examples[0].run_id).toBe(recorder.id); expect(examples[0].actor).toEqual(ACTOR);
     if (flow === "comparison-edit") {
-      expect(examples[0].final).toEqual({ ...original, comparative_rationale: humanComparison });
+      expect(examples[0].final).toEqual({ ...original, comparative_rationale: humanComparison, recommendation: { ...(original.recommendation as Record<string, unknown>), alternatives_rationale: humanComparison } });
       const saved = (await db().select().from(ideationProposals)).find(p => p.id === row.id)!;
       expect((saved.design as { original_ai: unknown }).original_ai).toEqual(original);
       expect(saved.design).toMatchObject({ slot_id: slot, run_id: recorder.id });

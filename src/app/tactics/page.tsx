@@ -21,7 +21,7 @@ export default async function TacticsPage() {
     loadState(),
     sessionContext(),
     listRejectedTacticCandidates(),
-    aiSectionEnabled("tactic_extraction").catch(() => false),
+    aiSectionEnabled("tactic_extraction"),
     listTacticSuggestions(),
   ]);
   const workspace = buildPlanWorkspace(state);
@@ -51,7 +51,7 @@ export default async function TacticsPage() {
       {/* With AI off nothing new is rejected; the list shows only if earlier runs left some. */}
       {ai || rejected.length > 0 ? (
       <section className="mt-8">
-        <h2 className="mb-2 text-caption font-semibold text-muted-foreground">Rejected by the AI ({pending.length})</h2>
+        <h2 className="mb-2 text-caption font-semibold uppercase tracking-[0.08em] text-muted-foreground">Rejected by the AI ({pending.length})</h2>
         <p className="mb-3 text-callout leading-5 text-muted-foreground">
           Tactic candidates the AI rejected while extracting tactics. If a real study was dropped, promote it: it is
           recorded by hand with its source quote, and can be mapped onto a gap at once.
@@ -67,12 +67,14 @@ export default async function TacticsPage() {
                   <p className="text-body text-foreground">{row.name}</p>
                   <p className="mt-1 text-callout text-foreground">{row.evidence_question}</p>
                   <p className="mt-1 text-callout text-muted-foreground">
-                    “{row.source_quote}” · {source?.title ?? row.source_id}
+                    {row.source_quote ? <>“{row.source_quote}” · </> : null}
+                    {source?.title ?? row.source_id}
+                    {row.source_context ? <> · {row.source_context.heading ? `${row.source_context.heading} · ` : ""}{row.source_context.location}</> : null}
                   </p>
                   <p className="mt-1 text-caption text-muted-foreground">
-                    AI reason: {row.critic_note} · score {row.score}
+                    {row.citation_error ?? <>AI reason: {row.critic_note} · score {row.score}</>}
                   </p>
-                  <div className="mt-2">
+                  {!row.citation_error ? <div className="mt-2">
                     <ActionDialog
                       endpoint="/api/iegp"
                       payload={{ action: "promote_tactic_candidate", candidate_id: row.id }}
@@ -111,7 +113,7 @@ export default async function TacticsPage() {
                         { name: "gap_id", label: "Map onto gap", type: "select", defaultValue: "", options: gapOptions },
                       ]}
                     />
-                  </div>
+                  </div> : null}
                 </article>
               );
             })}
