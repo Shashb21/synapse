@@ -10,6 +10,7 @@ import { nowIso } from "@/modules/kernel/ids";
 import { registerModule } from "@/modules/kernel/registry";
 import { PROPOSER_CRITIC_EXCHANGES, runAgenticCycle } from "@/modules/kernel/agentic";
 import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
+import { modelRows } from "@/modules/kernel/model-rows";
 import { NoRouteError } from "@/modules/llm/provider";
 import { recordEdit } from "@/modules/kernel/edit-records";
 import type { Actor, ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
@@ -226,13 +227,21 @@ async function llmReviews(
     reviews?: { gap_id?: string; verdict?: string; confidence?: unknown; note?: string }[];
   };
   const map = new Map<string, Review>();
-  for (const row of payload?.reviews ?? []) {
-    if (!row.gap_id) continue;
+  const problems = new Map<string, string>();
+  const rows = modelRows({
+    payload,
+    field: "reviews",
+    idField: "gap_id",
+    ids: args.placements.map((placement) => placement.gap_id),
+    problems,
+    report: (details) => ctx.run.note("answer:invalid", details),
+  });
+  for (const [gap_id, row] of rows) {
     if (row.verdict !== "keep" && row.verdict !== "revise") continue;
     if (typeof row.confidence !== "number" || !Number.isFinite(row.confidence)) continue;
-    const note = (row.note ?? "").trim();
+    const note = typeof row.note === "string" ? row.note.trim() : "";
     if (!note) continue;
-    map.set(row.gap_id, {
+    map.set(gap_id, {
       verdict: row.verdict,
       confidence: Math.max(0, Math.min(100, Math.round(row.confidence))),
       note,

@@ -120,6 +120,9 @@ type Row = Omit<MappingTableRow, "verdict" | "verdict_note">;
 type Review = z.infer<typeof reviewSchema>;
 type JudgeVerdict = { verdict: "accept" | "reject"; confidence: number; reason: string };
 
+/** Critic metadata explains a candidate; it is not part of the candidate revision. */
+const reviewEvidenceKey = (row: Row): string => evidenceHash({ ...row, review: null });
+
 const DIMENSION_KEYS = COVERAGE_DIMENSIONS.join(", ");
 const MAX_PAIRS_PER_PROMPT = 24;
 const REMEDY = "run S4 again or switch the S4 route in /admin/control.";
@@ -900,7 +903,7 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
         return rows.map((row) => {
           const review = reviews.get(row.gap_id)!;
           reviewByGap.set(row.gap_id, review);
-          reviewByCandidate.set(evidenceHash(row), review);
+          reviewByCandidate.set(reviewEvidenceKey(row), review);
           return {
             subject: subjectOf(row),
             verdict: review.verdict,
@@ -927,7 +930,7 @@ export const kgMappingModule: SynapseModule<MappingInput, MappingOutput> = {
         // a later revision can retain its gap ID while changing its evidence.
         const judgedRows = candidates.map((row) => ({
           ...row,
-          review: reviewByCandidate.get(evidenceHash(row)) ?? null,
+          review: reviewByCandidate.get(reviewEvidenceKey(row)) ?? null,
         }));
         const verdicts = await completeReviews(shared, judgedRows, "judge verdict",
           request => llmVerdicts(shared, request),

@@ -226,6 +226,7 @@ describe("the locked agentic loop", () => {
     // A candidate conceded mid-dialogue is still in the record, with the last word against it.
     expect(outcome.withdrawn.map((item) => item.subject)).toEqual(["b"]);
     expect(outcome.withdrawn[0]!.note).toBe("not a gap");
+    expect(outcome.withdrawn[0]!.revision).toMatch(/^[a-f0-9]{64}$/);
     expect(outcome.metrics.find((metric) => metric.name === "withdrawn_in_dialogue")!.value).toBe(1);
 
     const metricNames = outcome.metrics.map((metric) => metric.name);
@@ -375,6 +376,7 @@ describe("the locked agentic loop", () => {
     expect(criticRounds).toEqual([1]);
     expect(outcome.rounds).toHaveLength(1);
     expect(outcome.metrics.find(metric => metric.name === "exchanges")!.value).toBe(1);
+    expect(recorder.steps().find(step => step.name === "judge")!.detail).toContain("after 1 exchange");
   });
 
   it("runs an asynchronous final judge after the early-stop critic evidence", async () => {

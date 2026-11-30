@@ -97,7 +97,7 @@ export type AgenticOutcome<C> = {
    * against them. They never reach the judge, so without this they would vanish
    * from the record.
    */
-  withdrawn: { subject: string; note: string; score: number; issues?: string[] }[];
+  withdrawn: { subject: string; revision?: string; note: string; score: number; issues?: string[] }[];
   judged: JudgedCandidate<C>[];
   accepted: C[];
   rejected: JudgedCandidate<C>[];
@@ -377,6 +377,7 @@ export async function runAgenticCycle<C>(
     .filter((critique) => !surviving.has(critique.subject))
     .map((critique) => ({
       subject: critique.subject,
+      revision: critique.revision ?? "",
       note: critique.note,
       score: critique.score,
       issues: critique.issues,
@@ -387,7 +388,7 @@ export async function runAgenticCycle<C>(
   const judged = await ctx.run.step(
     "judge",
     () => cycle.judge({ candidates, critiques: judgeCritiques }),
-    `${candidates.length} candidate(s) after ${PROPOSER_CRITIC_EXCHANGES} exchange(s)`,
+    `${candidates.length} candidate(s) after ${rounds.length} exchange(s)`,
   );
   const accepted = judged.filter((item) => item.verdict === "accept").map((item) => item.candidate);
   const rejected = judged.filter((item) => item.verdict === "reject");
