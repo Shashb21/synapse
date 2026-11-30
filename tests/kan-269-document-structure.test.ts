@@ -144,6 +144,26 @@ describe("KAN-269 document structure extraction", () => {
     ]);
   });
 
+  it("retains the legacy standalone DrawingML text slide fragment", async () => {
+    const buffer = await officeZip({
+      "ppt/slides/slide1.xml": "<a:t>Synthetic slide text</a:t>",
+    });
+
+    const document = await parseLocalDocument({ filename: "minimal.pptx", buffer });
+
+    expect(document.blocks.map((block) => [block.location.ref, block.text])).toEqual([
+      ["Slide 1", "Synthetic slide text"],
+    ]);
+  });
+
+  it("does not treat a comment inside an ordinary PowerPoint slide as readable source", async () => {
+    const buffer = await officeZip({
+      "ppt/slides/slide1.xml": "<p:sld><!-- <a:t>Comment only</a:t> --><p:pic/></p:sld>",
+    });
+
+    await expect(parseLocalDocument({ filename: "comment-only.pptx", buffer })).rejects.toThrow(/contains no readable text/i);
+  });
+
   it("keeps tables between their surrounding PowerPoint shapes", async () => {
     const shape = (text: string) => `<p:sp><p:txBody><a:p><a:r><a:t>${text}</a:t></a:r></a:p></p:txBody></p:sp>`;
     const table = '<p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>34%</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>';
