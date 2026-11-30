@@ -23,16 +23,49 @@ function decodeXml(s: string): string {
     });
 }
 
-function textsIn(xml: string, tag: string): string[] {
-  const re = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)</${tag}>`, "g");
-  return [...xml.matchAll(re)].map((match) => decodeXml(match[1] ?? "")).filter((text) => Boolean(text.trim()));
-}
-
 function paragraphsIn(xml: string, namespace: "a" | "w"): string[] {
   const paragraph = new RegExp(`<${namespace}:p\\b[^>]*>([\\s\\S]*?)</${namespace}:p>`, "g");
   return [...xml.matchAll(paragraph)]
-    .map((match) => textsIn(match[1] ?? "", `${namespace}:t`).join("").trim())
+    .map((match) => paragraphText(match[1] ?? "", namespace).trim())
     .filter(Boolean);
+}
+
+/** Preserve XML text-run separators before dropping genuinely empty paragraphs. */
+function paragraphText(xml: string, namespace: "a" | "w"): string {
+  const token = new RegExp(
+    `<${namespace}:t\\b[^>]*>([\\s\\S]*?)</${namespace}:t>|<${namespace}:(?:br|tab)\\b[^>]*/\\s*>`,
+    "g",
+  );
+  return [...xml.matchAll(token)].map((match) => {
+    if (match[1] !== undefined) return decodeXml(match[1]);
+    return match[0].includes(":br") ? "\n" : "\t";
+  }).join("");
+}
+
+/** Decode explicit byte-order marks rather than treating UTF-16 source text as UTF-8. */
+export function decodeTextBuffer(buffer: Buffer): string {
+  if (buffer.subarray(0, 4).equals(Buffer.from([0xff, 0xfe, 0x00, 0x00])) || buffer.subarray(0, 4).equals(Buffer.from([0x00, 0x00, 0xfe, 0xff]))) {
+    throw new Error("Text uses UTF-32 encoding, which is not supported. Re-save it as UTF-8 or UTF-16.");
+  }
+  if (buffer.subarray(0, 2).equals(Buffer.from([0xff, 0xfe]))) return buffer.subarray(2).toString("utf16le");
+  if (buffer.subarray(0, 2).equals(Buffer.from([0xfe, 0xff]))) {
+    const bytes = Buffer.from(buffer.subarray(2));
+    for (let index = 0; index + 1 < bytes.length; index += 2) {
+      const first = bytes[index]!;
+      bytes[index] = bytes[index + 1]!;
+      bytes[index + 1] = first;
+    }
+    return bytes.toString("utf16le");
+  }
+  return buffer.toString("utf8");
+}
+
+function rowContext(headerCells: string[], rowCells: string[], rowIndex: number, cellIndex: number): string[] {
+  if (rowIndex === 0) return [];
+  return [
+    headerCells[cellIndex] ? `column header: ${headerCells[cellIndex]}` : "",
+    cellIndex > 0 && rowCells[0] ? `row header: ${rowCells[0]}` : "",
+  ].filter(Boolean);
 }
 
 function officeBlock(
@@ -103,13 +136,12 @@ async function parsePptx(buffer: Buffer): Promise<Omit<ParsedBlock, "id">[]> {
       const headerCells = [...(rows[0]?.[1] ?? "").matchAll(/<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/g)]
         .map((cell) => paragraphsIn(cell[1] ?? "", "a").join(" ").trim());
       rows.forEach((row, rowIndex) => {
-        [...(row[1] ?? "").matchAll(/<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/g)].forEach((cell, cellIndex) => {
+        const cells = [...(row[1] ?? "").matchAll(/<a:tc\b[^>]*>([\s\S]*?)<\/a:tc>/g)];
+        const rowCells = cells.map((cell) => paragraphsIn(cell[1] ?? "", "a").join(" ").trim());
+        cells.forEach((cell, cellIndex) => {
           const text = paragraphsIn(cell[1] ?? "", "a").join("\n").trim();
           if (!text) return;
-          const context = rowIndex === 0 ? [] : [
-            headerCells[cellIndex] ? `column header: ${headerCells[cellIndex]}` : "",
-            headerCells[0] && cellIndex > 0 ? `row header: ${headerCells[0]}` : "",
-          ].filter(Boolean);
+          const context = rowContext(headerCells, rowCells, rowIndex, cellIndex);
           blocks.push({
             location: { kind: "slide", ref: `Slide ${position} table ${tableIndex + 1}, row ${rowIndex + 1}, column ${cellIndex + 1}${context.length ? ` (${context.join("; ")})` : ""}` },
             heading: `Table ${tableIndex + 1}`,
@@ -136,7 +168,7 @@ async function pptxSlides(zip: JSZip): Promise<PptxSlide[]> {
   if (!presentation || !relationships) return Promise.all(fallback.map(async (file, index) => ({
     file,
     position: index + 1,
-    hidden: /<p:sld\b[^>]*\bshow=["']0["']/i.test(await zip.files[file]!.async("string")),
+    hidden: /<p:sld\b[^>]*\bshow=["'](?:0|false)["']/i.test(await zip.files[file]!.async("string")),
   })));
   const [presentationXml, relationshipXml] = await Promise.all([presentation.async("string"), relationships.async("string")]);
   const attribute = (text: string, name: string) => new RegExp(`\\b${name}=["']([^"']+)["']`, "i").exec(text)?.[1];
@@ -152,7 +184,7 @@ async function pptxSlides(zip: JSZip): Promise<PptxSlide[]> {
   return Promise.all(files.map(async (file, index) => ({
     file,
     position: index + 1,
-    hidden: /<p:sld\b[^>]*\bshow=["']0["']/i.test(await zip.files[file]!.async("string")),
+    hidden: /<p:sld\b[^>]*\bshow=["'](?:0|false)["']/i.test(await zip.files[file]!.async("string")),
   })));
 }
 
@@ -166,14 +198,18 @@ async function appendPptxNotes(
     const noteNumber = Number(file.match(/notesSlide(\d+)/i)?.[1] ?? 0);
     const rels = zip.file(`ppt/notesSlides/_rels/notesSlide${noteNumber}.xml.rels`);
     const relXml = rels ? await rels.async("string") : "";
-    const target = /Target=["'][^"']*slide(\d+)\.xml["']/i.exec(relXml)?.[1];
-    const sourceFile = target ? `ppt/slides/slide${target}.xml` : `ppt/slides/slide${noteNumber}.xml`;
+    const target = /<Relationship\b[^>]*\bTarget=["']([^"']*slides\/slide\d+\.xml)["']/i.exec(relXml)?.[1];
+    if (!target) continue;
+    const sourceFile = `ppt/${target.replace(/^(?:\.\.\/)+/, "")}`;
     const slide = slides.find((candidate) => candidate.file === sourceFile);
-    if (slide?.hidden) continue;
+    if (!slide || slide.hidden) continue;
     const xml = await zip.files[file]!.async("string");
-    paragraphsIn(xml, "a").forEach((text, index) => blocks.push(officeBlock(
+    const body = [...xml.matchAll(/<p:sp\b[^>]*>([\s\S]*?)<\/p:sp>/g)]
+      .find((shape) => /<p:ph\b[^>]*\btype=["']body["']/i.test(shape[1] ?? ""))?.[1];
+    if (!body) continue;
+    paragraphsIn(body, "a").forEach((text, index) => blocks.push(officeBlock(
       text,
-      { kind: "slide", ref: `Slide ${slide?.position ?? noteNumber} notes` },
+      { kind: "slide", ref: `Slide ${slide.position} notes` },
       index,
       "Speaker notes",
     )));
@@ -194,16 +230,15 @@ async function parseDocx(buffer: Buffer): Promise<Omit<ParsedBlock, "id">[]> {
     const value = match[0];
     if (value.startsWith("<w:tbl")) {
       tableIndex += 1;
-      [...value.matchAll(/<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g)].forEach((row, rowIndex) => {
-        const rows = [...value.matchAll(/<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g)];
-        const headerCells = [...(rows[0]?.[1] ?? "").matchAll(/<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g)]
+      const rows = [...value.matchAll(/<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g)];
+      const headerCells = [...(rows[0]?.[1] ?? "").matchAll(/<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g)]
           .map((cell) => paragraphsIn(cell[1] ?? "", "w").join(" ").trim());
-        [...(row[1] ?? "").matchAll(/<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g)].forEach((cell, cellIndex) => {
+      rows.forEach((row, rowIndex) => {
+        const cells = [...(row[1] ?? "").matchAll(/<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g)];
+        const rowCells = cells.map((cell) => paragraphsIn(cell[1] ?? "", "w").join(" ").trim());
+        cells.forEach((cell, cellIndex) => {
           const text = paragraphsIn(cell[1] ?? "", "w").join("\n").trim();
-          const context = rowIndex === 0 ? [] : [
-            headerCells[cellIndex] ? `column header: ${headerCells[cellIndex]}` : "",
-            headerCells[0] && cellIndex > 0 ? `row header: ${headerCells[0]}` : "",
-          ].filter(Boolean);
+          const context = rowContext(headerCells, rowCells, rowIndex, cellIndex);
           if (text) blocks.push({
             location: { kind: "section", ref: `Table ${tableIndex}, row ${rowIndex + 1}, column ${cellIndex + 1}${context.length ? ` (${context.join("; ")})` : ""}` },
             heading: `Table ${tableIndex}`,
@@ -241,8 +276,10 @@ async function officeExtractionWarnings(buffer: Buffer, format: "pptx" | "docx")
   for (const slide of slides) {
     if (slide.hidden) continue;
     const xml = await zip.files[slide.file]!.async("string");
-    const withoutTables = xml.replace(/<a:tbl\b[^>]*>[\s\S]*?<\/a:tbl>/g, "");
-    if (/<p:pic\b|<c:chart\b|<p:graphicFrame\b/i.test(withoutTables)) {
+    const tableFramesContainOmittedContent = [...xml.matchAll(/<p:graphicFrame\b[^>]*>([\s\S]*?)<\/p:graphicFrame>/g)]
+      .some((frame) => /<a:tbl\b/i.test(frame[1] ?? "") && /<(?:p:pic|c:chart|p:graphicFrame)\b/i.test(frame[1] ?? ""));
+    const withoutTables = xml.replace(/<p:graphicFrame\b[^>]*>[\s\S]*?<a:tbl\b[^>]*>[\s\S]*?<\/a:tbl>[\s\S]*?<\/p:graphicFrame>/g, "");
+    if (tableFramesContainOmittedContent || /<p:pic\b|<c:chart\b|<p:graphicFrame\b/i.test(withoutTables)) {
       warnings.push(`Slide ${slide.position} contains image, chart, or unsupported object content that was not extracted`);
     }
   }
@@ -310,8 +347,7 @@ export async function parseLocalDocument(args: {
     mime === "text/plain" ||
     mime === "text/markdown"
   ) {
-    const paragraphs = args.buffer
-      .toString("utf8")
+    const paragraphs = decodeTextBuffer(args.buffer)
       .replace(/^\uFEFF/, "")
       .split(/\n+/)
       .map((p) => p.replace(/^#+\s*/, "").trim())

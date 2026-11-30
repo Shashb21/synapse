@@ -24,7 +24,7 @@ import {
   extractCandidateTactics,
   splitSourceIntoBlocks,
 } from "@/lib/iegp/engine";
-import { parseLocalDocument } from "@/lib/ingest/local-parse";
+import { decodeTextBuffer, parseLocalDocument } from "@/lib/ingest/local-parse";
 import { parseWithLlm } from "@/lib/ingest/llm-structure";
 import { isTestStub, requireLlm } from "@/modules/kernel/llm";
 import type { ActorFunction, SourceType } from "@/lib/iegp/enums";
@@ -133,7 +133,7 @@ async function parsePayload(ctx: ModuleContext, file_id: string, record: SourceF
         const local = record.mime.startsWith("text/") || record.filename.endsWith(".txt")
           ? undefined
           : await parseLocalDocument({ filename: record.filename, buffer, mime: record.mime });
-        const text = local ? local.blocks.map((block) => block.text).join("\n\n") : buffer.toString("utf8");
+        const text = local ? local.blocks.map((block) => block.text).join("\n\n") : decodeTextBuffer(buffer);
         return {
           text,
           sections: local?.blocks.map((block) => ({
