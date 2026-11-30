@@ -43,10 +43,10 @@ const RECORDING = recordingFile as Recording;
 
 /** Tie the playback dialogue to the same recording used for exact request matching. */
 export function replayExecutionFor(workspaceId: string, recording: Recording = RECORDING) {
-  return {
-    workspace_id: workspaceId, fixture: recording.fixture, mode: "replay" as const,
-    final_revision_critique: recording.final_revision_critique === true,
-  };
+  const execution = { workspace_id: workspaceId, fixture: recording.fixture, mode: "replay" as const };
+  return recording.final_revision_critique === true
+    ? { ...execution, final_revision_critique: true as const }
+    : execution;
 }
 
 const kindOf = (id: string) => id.match(/^[A-Za-z]+/)?.[0];
