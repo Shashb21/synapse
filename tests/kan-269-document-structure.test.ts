@@ -18,7 +18,7 @@ describe("KAN-269 document structure extraction", () => {
       "ppt/slides/slide2.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Visible first</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
       "ppt/slides/slide3.xml": '<p:sld show="0"><p:sp><p:txBody><a:p><a:r><a:t>Do not ingest</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
       "ppt/notesSlides/notesSlide1.xml": '<p:notes><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Explicit note</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>2</a:t></a:r></a:p></p:txBody></p:sp></p:notes>',
-      "ppt/notesSlides/_rels/notesSlide1.xml.rels": '<Relationships><Relationship Target="../../slides/slide1.xml"/></Relationships>',
+      "ppt/notesSlides/_rels/notesSlide1.xml.rels": '<Relationships><Relationship Target="../slides/slide1.xml"/></Relationships>',
     });
 
     const document = await parseLocalDocument({ filename: "fictional-deck.pptx", buffer });
@@ -88,9 +88,9 @@ describe("KAN-269 document structure extraction", () => {
       "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>',
       "ppt/slides/slide1.xml": '<p:sld show="false"><p:sp><p:txBody><a:p><a:r><a:t>Hidden</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
       "ppt/notesSlides/notesSlide1.xml": '<p:notes><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Not evidence</a:t></a:r></a:p></p:txBody></p:sp></p:notes>',
-      "ppt/notesSlides/_rels/notesSlide1.xml.rels": '<Relationships><Relationship Target="../../slides/slide1.xml"/></Relationships>',
+      "ppt/notesSlides/_rels/notesSlide1.xml.rels": '<Relationships><Relationship Target="../slides/slide1.xml"/></Relationships>',
       "ppt/notesSlides/notesSlide9.xml": '<p:notes><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Unlisted note</a:t></a:r></a:p></p:txBody></p:sp></p:notes>',
-      "ppt/notesSlides/_rels/notesSlide9.xml.rels": '<Relationships><Relationship Target="../../slides/slide9.xml"/></Relationships>',
+      "ppt/notesSlides/_rels/notesSlide9.xml.rels": '<Relationships><Relationship Target="../slides/slide9.xml"/></Relationships>',
     });
 
     await expect(parseLocalDocument({ filename: "notes-only.pptx", buffer })).rejects.toThrow(/contains no readable text/i);
@@ -118,6 +118,142 @@ describe("KAN-269 document structure extraction", () => {
     await expect(parseLocalDocument({ filename: "pictured.pptx", buffer: pictured })).resolves.toMatchObject({
       extraction_warnings: [expect.stringMatching(/not extracted/i)],
     });
+  });
+
+  it("preserves a PowerPoint line break that contains run properties", async () => {
+    const buffer = await officeZip({
+      "ppt/slides/slide1.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>North</a:t></a:r><a:br><a:rPr lang="en-US"/></a:br><a:r><a:t>America</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
+    });
+
+    const document = await parseLocalDocument({ filename: "formatted-break.pptx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["North\nAmerica"]);
+  });
+
+  it("excludes a hidden slide when its show attribute contains XML whitespace", async () => {
+    const buffer = await officeZip({
+      "ppt/slides/slide1.xml": '<p:sld show = "false"><p:sp><a:p><a:r><a:t>Hidden slide</a:t></a:r></a:p></p:sp><p:pic/></p:sld>',
+      "ppt/slides/slide2.xml": '<p:sld><p:sp><a:p><a:r><a:t>Visible slide</a:t></a:r></a:p></p:sp></p:sld>',
+      "ppt/notesSlides/notesSlide7.xml": '<p:notes><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Hidden note</a:t></a:r></a:p></p:txBody></p:sp></p:notes>',
+      "ppt/notesSlides/_rels/notesSlide7.xml.rels": '<Relationships><Relationship Target="/ppt/slides/slide1.xml"/></Relationships>',
+    });
+
+    const document = await parseLocalDocument({ filename: "hidden-slide.pptx", buffer });
+
+    expect(document.blocks.map((block) => [block.location.ref, block.text])).toEqual([["Slide 2", "Visible slide"]]);
+    expect(document.extraction_warnings).toEqual([]);
+  });
+
+  it("uses the PowerPoint root rather than lookalike slide tags in comments", async () => {
+    const buffer = await officeZip({
+      "ppt/presentation.xml": '<p:presentation><p:sldIdLst><p:sldId r:id="rId1"/><p:sldId r:id="rId2"/></p:sldIdLst></p:presentation>',
+      "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>',
+      "ppt/slides/slide1.xml": '<!-- legal comment: <p:sld show="true"> --><p:sld show="0"><p:sp><p:txBody><a:p><a:r><a:t>Hidden text</a:t></a:r></a:p></p:txBody></p:sp><p:pic/></p:sld>',
+      "ppt/slides/slide2.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Visible text</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
+      "ppt/notesSlides/notesSlide1.xml": '<p:notes><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Hidden note</a:t></a:r></a:p></p:txBody></p:sp></p:notes>',
+      "ppt/notesSlides/_rels/notesSlide1.xml.rels": '<Relationships><Relationship Target="../slides/slide1.xml"/></Relationships>',
+    });
+
+    const document = await parseLocalDocument({ filename: "commented-hidden.pptx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["Visible text"]);
+    expect(document.fullText).not.toMatch(/Hidden (text|note)/);
+    expect(document.extraction_warnings).toEqual([]);
+  });
+
+  it("keeps manifest positions and warns when a listed PowerPoint slide part is missing", async () => {
+    const buffer = await officeZip({
+      "ppt/presentation.xml": '<p:presentation><p:sldIdLst><p:sldId r:id="rId1"/><p:sldId r:id="rId2"/></p:sldIdLst></p:presentation>',
+      "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="rId1" Target="slides/missing.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>',
+      "ppt/slides/slide2.xml": '<p:sld><p:sp><p:txBody><a:p><a:r><a:t>Second position</a:t></a:r></a:p></p:txBody></p:sp></p:sld>',
+    });
+
+    const document = await parseLocalDocument({ filename: "missing-slide.pptx", buffer });
+
+    expect(document.blocks.map((block) => block.location.ref)).toEqual(["Slide 2"]);
+    expect(document.extraction_warnings).toEqual([expect.stringMatching(/Slide 1.*missing|Slide 1.*could not be read/i)]);
+  });
+
+  it("preserves nested Word table text without assigning outer-table headers", async () => {
+    const buffer = await officeZip({
+      "word/document.xml": '<w:document><w:body><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Outer header</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Outer before</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner value</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>Outer after</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>',
+    });
+
+    const document = await parseLocalDocument({ filename: "nested-table.docx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["Outer header", "Outer before", "Inner value", "Outer after"]);
+    expect(document.blocks.every((block) => !block.location.ref.includes("column header:"))).toBe(true);
+    expect(document.extraction_warnings).toEqual(expect.arrayContaining([
+      expect.stringMatching(/nested Word table.*provenance uncertain/i),
+    ]));
+  });
+
+  it("resolves package-absolute slide relationships in the presentation and notes", async () => {
+    const buffer = await officeZip({
+      "ppt/presentation.xml": '<p:presentation><p:sldIdLst><p:sldId r:id="rId2"/><p:sldId r:id="rId1"/></p:sldIdLst></p:presentation>',
+      "ppt/_rels/presentation.xml.rels": '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="/ppt/slides/slide2.xml"/></Relationships>',
+      "ppt/slides/slide1.xml": '<p:sld><p:sp><a:p><a:r><a:t>Second slide</a:t></a:r></a:p></p:sp></p:sld>',
+      "ppt/slides/slide2.xml": '<p:sld><p:sp><a:p><a:r><a:t>First slide</a:t></a:r></a:p></p:sp></p:sld>',
+      "ppt/notesSlides/notesSlide7.xml": '<p:notes><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Visible note</a:t></a:r></a:p></p:txBody></p:sp></p:notes>',
+      "ppt/notesSlides/_rels/notesSlide7.xml.rels": '<Relationships><Relationship TargetMode="External" Target="/ppt/slides/slide1.xml"/><Relationship Target="/ppt/slides/slide2.xml"/></Relationships>',
+    });
+
+    const document = await parseLocalDocument({ filename: "absolute-targets.pptx", buffer });
+
+    expect(document.blocks.map((block) => [block.location.ref, block.text])).toEqual([
+      ["Slide 1", "First slide"],
+      ["Slide 2", "Second slide"],
+      ["Slide 1 notes", "Visible note"],
+    ]);
+  });
+
+  it.each(["chart first", "table first", "diagram first"])("warns for an omitted graphic beside an extracted table (%s)", async (order) => {
+    const chart = '<p:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rId4"/></a:graphicData></a:graphic></p:graphicFrame>';
+    const diagram = '<p:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds r:dm="rId5"/></a:graphicData></a:graphic></p:graphicFrame>';
+    const table = '<p:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Cell</a:t></a:r></a:p></a:txBody></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>';
+    const frames = { "chart first": chart + table, "table first": table + chart, "diagram first": diagram + table }[order];
+    const buffer = await officeZip({ "ppt/slides/slide1.xml": `<p:sld><p:cSld><p:spTree>${frames}</p:spTree></p:cSld></p:sld>` });
+
+    const document = await parseLocalDocument({ filename: "chart-with-table.pptx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["Cell"]);
+    expect(document.extraction_warnings).toEqual([expect.stringMatching(/Slide 1.*not extracted/i)]);
+  });
+
+  it("warns for a native image fill in a PowerPoint table cell", async () => {
+    const buffer = await officeZip({
+      "ppt/slides/slide1.xml": '<p:sld><p:graphicFrame><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tr><a:tc><a:txBody><a:p><a:r><a:t>Cell</a:t></a:r></a:p></a:txBody><a:tcPr><a:blipFill><a:blip r:embed="rIdImage"/><a:stretch><a:fillRect/></a:stretch></a:blipFill></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame></p:sld>',
+    });
+
+    const document = await parseLocalDocument({ filename: "cell-image-fill.pptx", buffer });
+
+    expect(document.blocks.map((block) => block.text)).toEqual(["Cell"]);
+    expect(document.extraction_warnings).toEqual([expect.stringMatching(/Slide 1.*not extracted/i)]);
+  });
+
+  it("aligns Word table context with the grid when a header spans columns", async () => {
+    const cell = (text: string, properties = "") =>
+      `<w:tc><w:tcPr>${properties}</w:tcPr><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`;
+    const header = cell("Region", '<w:gridSpan w:val="2"/>') + cell("Coverage");
+    const north = cell("North") + cell("East") + cell("34%");
+    const south = cell("South") + cell("58%", '<w:gridSpan w:val="2"/>');
+    const withoutRowLabel = '<w:trPr><w:gridBefore w:val="1"/></w:trPr>' + cell("West") + cell("12%");
+    const table = `<w:tbl><w:tblGrid><w:gridCol/><w:gridCol/><w:gridCol/></w:tblGrid><w:tr>${header}</w:tr><w:tr>${north}</w:tr><w:tr>${south}</w:tr><w:tr>${withoutRowLabel}</w:tr></w:tbl>`;
+    const buffer = await officeZip({ "word/document.xml": `<w:document><w:body>${table}</w:body></w:document>` });
+
+    const document = await parseLocalDocument({ filename: "merged-header.docx", buffer });
+
+    expect(document.blocks.map((block) => [block.text, block.location.ref])).toEqual([
+      ["Region", "Table 1, row 1, column 1"],
+      ["Coverage", "Table 1, row 1, column 3"],
+      ["North", "Table 1, row 2, column 1 (column header: Region)"],
+      ["East", "Table 1, row 2, column 2 (column header: Region; row header: North)"],
+      ["34%", "Table 1, row 2, column 3 (column header: Coverage; row header: North)"],
+      ["South", "Table 1, row 3, column 1 (column header: Region)"],
+      ["58%", "Table 1, row 3, column 2 (row header: South)"],
+      ["West", "Table 1, row 4, column 2 (column header: Region)"],
+      ["12%", "Table 1, row 4, column 3 (column header: Coverage)"],
+    ]);
   });
 
   it("keeps partially readable source and rejects documents with no readable source", async () => {
