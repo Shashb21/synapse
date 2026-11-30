@@ -642,22 +642,6 @@ export function buildTimeline(args: {
       .filter((upstream) => resolved.has(upstream))
       .map((upstream) => ({ id: upstream, reason: saved?.meta?.dependency_reasons?.[upstream] ?? null }));
   };
-  for (const id of resolved.keys()) {
-    const saved = resolved.get(id)!.candidate.saved;
-    for (const upstream of acceptedDependencies(saved)) {
-      if (upstream === id || resolved.has(upstream)) continue;
-      const known = allCandidates.get(upstream);
-      problems.push({
-        kind: "dangling",
-        activity_id: id,
-        upstream_id: upstream,
-        message: `${nameOf(id)} waits on ${known ? known.tactic.name : upstream}, which ${
-          known ? "has no dates on the timeline" : "is not on the timeline"
-        }. Date it, or edit the dependencies.`,
-      });
-    }
-  }
-
   // A model's proposals: this build's fresh answer, else what the row kept.
   // Never one a person rejected or already accepted, never the activity itself.
   const proposalsOf = (id: string): ProposedDependency[] => {
@@ -796,6 +780,24 @@ export function buildTimeline(args: {
     };
     placed.set(id, activity);
     activities.push(activity);
+  }
+
+  // A dependency can resolve initially but then be moved to pending while its
+  // schedule is placed. Diagnose against the final timeline, not that interim set.
+  for (const id of placed.keys()) {
+    const saved = resolved.get(id)!.candidate.saved;
+    for (const upstream of acceptedDependencies(saved)) {
+      if (upstream === id || placed.has(upstream)) continue;
+      const known = allCandidates.get(upstream);
+      problems.push({
+        kind: "dangling",
+        activity_id: id,
+        upstream_id: upstream,
+        message: `${nameOf(id)} waits on ${known ? known.tactic.name : upstream}, which ${
+          known ? "has no dates on the timeline" : "is not on the timeline"
+        }. Date it, or edit the dependencies.`,
+      });
+    }
   }
 
   // Start, end and readout: a readout can fall before the end, and the window must hold the whole bar.

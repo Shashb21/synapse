@@ -447,6 +447,62 @@ describe("KAN-85: inclusion, objective and outputs", () => {
     });
   });
 
+  it("reports a saved dependency when its upstream schedule overflows during placement", () => {
+    const state = buildSeed();
+    const [upstream, overflowed, downstream] = state.tactics.filter((candidate) =>
+      state.coverages.some((coverage) => coverage.tactic_id === candidate.id),
+    );
+    expect(upstream).toBeDefined();
+    expect(overflowed).toBeDefined();
+    expect(downstream).toBeDefined();
+    upstream!.start_date = "9999-11-01";
+    upstream!.evidence_available = "9999-12-01";
+    overflowed!.start_date = null;
+    overflowed!.evidence_available = null;
+
+    const model = buildTimeline({
+      state,
+      placements: [],
+      overrides: [
+        {
+          id: `ACT-${downstream!.id}`,
+          start_date: "9999-12-01",
+          end_date: "9999-12-02",
+          readout_date: null,
+          lane: "unprioritized",
+          depends_on: [`ACT-${overflowed!.id}`],
+          meta: { depends_locked: true },
+        },
+      ],
+      designs: new Map([
+        [upstream!.id, { duration_months: 1, readout_lag_months: 0 }],
+        [overflowed!.id, { duration_months: 1, readout_lag_months: 0 }],
+      ]),
+      estimates: new Map([
+        [`ACT-${overflowed!.id}`, { start_offset_months: 1, duration_months: 1, readout_lag_months: 0, rationale: "Scheduled after the upstream readout." }],
+      ]),
+      dependencies: new Map([
+        [`ACT-${overflowed!.id}`, { upstream: [{ id: `ACT-${upstream!.id}`, reason: "Uses its evidence." }] }],
+      ]),
+      anchor: "9999-10-01",
+    });
+
+    expect(model.pending.some((activity) => activity.tactic_id === overflowed!.id)).toBe(true);
+    expect(model.activities.find((activity) => activity.tactic_id === downstream!.id)).toMatchObject({
+      depends_on: [`ACT-${overflowed!.id}`],
+      start_date: "9999-12-01",
+      end_date: "9999-12-02",
+    });
+    expect(model.problems).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        kind: "dangling",
+        activity_id: `ACT-${downstream!.id}`,
+        upstream_id: `ACT-${overflowed!.id}`,
+        message: expect.stringContaining(downstream!.name),
+      }),
+    ]));
+  });
+
   it("classifies completed as historical, proposed as not yet in the plan, and lists cancelled ones", () => {
     expect(inclusionOf("completed")).toBe("completed");
     expect(inclusionOf("proposed")).toBe("proposed");
