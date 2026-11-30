@@ -50,7 +50,7 @@ export function applyEvidenceDeadline(
   if (isDay(projectedReadout)) {
     return assessProjection(projectedReadout, "Confirm the proposed evidence availability date.");
   }
-  if (isDay(projectedStart) && Number.isSafeInteger(duration) && Number.isSafeInteger(lag) && duration > 0 && lag >= 0) {
+  if (isDay(projectedStart) && Number.isFinite(duration) && Number.isFinite(lag) && duration > 0 && lag >= 0) {
     const latestMonth = (9999 - Number(projectedStart.slice(0, 4))) * 12 + 12 - Number(projectedStart.slice(5, 7));
     if (duration + lag <= latestMonth) {
       const readout = addMonths(addMonths(projectedStart, duration), lag);
