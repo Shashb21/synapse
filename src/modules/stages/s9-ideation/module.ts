@@ -1,5 +1,6 @@
 import { stageWrite } from "@/modules/kernel/stage-publication";
 import { TrustedApplicationError } from "@/modules/kernel/stage-errors";
+import { applyEvidenceDeadline } from "./deadline";
 import { buildIdeationGapBrief, ideationAcceptanceBasis, type IdeationGapBrief } from "./context";
 import { ideationRecommendationSchema, ideationGapOutcomeSchema, type IdeationGapOutcome, type IdeationRecommendation } from "./recommendation-contract";
 import { relationshipVersion } from "@/lib/iegp/relationship-version";
@@ -171,7 +172,7 @@ Return decisions only for entries in candidates. On retry, use accepted_ranks to
 Return JSON only: {"gaps":[{"gap_id":"","outcome":{"status":"options","explanation":""},"decisions":[{"id":"","verdict":"accept","rank":1,"confidence":0,"reason":"",${REFERENCE_EXAMPLE}}]}]}`;
 
 /** Same reasoning safeguards apply during generation, revision, criticism and judgement. */
-const RECOMMENDATION_CONTRACT = `The per-gap brief is sourced context, not a new assessment. S4 recorded coverage remains authoritative: never close the gap or overwrite coverage. Keep missing/conflicting requirements explicit; a planning comparator is not a confirmed requirement. Any suggested requirement requires human confirmation. Separate studies cannot silently become comparative evidence; explain methodological feasibility and comparator availability/design compatibility checks. Surface apparent disagreement with recorded coverage as coverage_discrepancy, preserving the assessment and making the option conditional on review. Judge additional contribution toward the remaining need, not generic scientific plausibility. Unknown feasibility must remain conditional with required checks. Never silently relax evidence_needed_by or imply planned output is available today. Ratings are non-probabilistic review ratings.
+const RECOMMENDATION_CONTRACT = `The per-gap brief is sourced context, not a new assessment. S4 recorded coverage remains authoritative: never close the gap or overwrite coverage. Keep missing/conflicting requirements explicit; a planning comparator is not a confirmed requirement. Any suggested requirement requires human confirmation. Separate studies cannot silently become comparative evidence; explain methodological feasibility and comparator availability/design compatibility checks. Surface apparent disagreement with recorded coverage as coverage_discrepancy, preserving the assessment and making the option conditional on review. Judge additional contribution toward the remaining need, not generic scientific plausibility. Unknown feasibility must remain conditional with required checks. Never silently relax evidence_needed_by or imply planned output is available today. Deadline status is calculated in code when the required dates are available. Ratings are non-probabilistic review ratings.
 Every currently generated tactic must contain contract_version:2 and recommendation:{remaining_need:"meaningful remaining need",incremental_contribution:"specific added contribution, or review of unchanged output for reuse",alternatives_rationale:"why preferable to relevant alternatives",feasibility:{status:"credible|conditional|infeasible|unknown",required_checks:["specific unresolved checks"]},coverage_discrepancy:null,deadline:{status:"timely|conditional|late|unknown",explanation:"relation to the recorded evidence deadline and limitations"}}. If a discrepancy exists, coverage_discrepancy is an explanation and required_checks must include its review. Conditional/unknown feasibility requires nonempty required_checks. The critic and judge must explicitly assess these fields and preserve unresolved checks; reject or revise unsupported claims rather than filling in missing facts.`;
 
 const REMEDY = "run ideation again or switch the S9 route in /admin/control.";
@@ -391,7 +392,7 @@ const finite = (value: unknown): value is number => typeof value === "number" &&
  * Checks one tactic from the model. Returns what is wrong with it, so the model
  * can be asked again; nothing is filled in on its behalf.
  */
-function parseTactic(raw: Record<string, unknown>, library: LibraryTactic[], supplied: ReturnType<typeof suppliedJudgementRecords>): { tactic: Omit<Proposal, "id" | "gap_id" | "score" | "critic_note" | "judge_note" | "rank"> } | { problem: string } {
+function parseTactic(raw: Record<string, unknown>, library: LibraryTactic[], supplied: ReturnType<typeof suppliedJudgementRecords>, deadline: string | null | undefined): { tactic: Omit<Proposal, "id" | "gap_id" | "score" | "critic_note" | "judge_note" | "rank"> } | { problem: string } {
   const problems: string[] = [];
   const references = inspectSuppliedJudgementReferences(supplied, raw.references);
   if (!references.length) problems.push("Supporting references must identify supplied records and the claims they support");
@@ -423,12 +424,14 @@ function parseTactic(raw: Record<string, unknown>, library: LibraryTactic[], sup
   if (!recommendationResult.success) problems.push("recommendation must explain remaining need, incremental contribution, alternatives, feasibility checks, coverage discrepancy and deadline");
   if (raw.contract_version !== 2) problems.push("contract_version must be 2");
   const kind = raw.proposal_kind;
+  const duration = raw.duration_months as number;
+  const lag = raw.readout_lag_months as number;
   let scope: ExpansionScope | null = null;
   const target = typeof raw.target_tactic_id === "string" ? raw.target_tactic_id : null;
+  const existing = target === null ? undefined : library.find(tactic => tactic.id === target);
   if (raw.target_tactic_id !== null && typeof raw.target_tactic_id !== "string") problems.push("target_tactic_id must explicitly be a string or null");
   if (kind !== "new" && kind !== "expansion" && kind !== "reuse") problems.push("proposal_kind must be new, expansion or reuse");
   if (kind === "reuse") {
-    const existing = library.find(tactic => tactic.id === target);
     if (!existing || existing.review_status !== "accepted" || existing.status === "cancelled") problems.push("Reuse requires an existing eligible accepted tactic");
     if (existing && (type !== existing.type || (["evidence_question", "population", "comparator", "outcomes", "data_source", "study_design"] as const).some(key => fields[key] !== existing[key].trim()))) problems.push("Reuse must preserve the target's recorded design and question unchanged; added analysis or changed scope is expansion");
     if (raw.expansion_scope !== null) problems.push("Reuse adds no work and cannot carry expansion scope; new analysis is expansion");
@@ -439,7 +442,7 @@ function parseTactic(raw: Record<string, unknown>, library: LibraryTactic[], sup
       if (!target?.trim()) throw new TrustedApplicationError("Expansion requires an explicit nonempty target_tactic_id");
       scope = expansionScopeSchema.parse(modelExpansionScope(raw.expansion_scope));
       assertExpansionDesign({name: fields.name, evidence_question: fields.evidence_question, type, design: fields}, scope);
-      validateExpansion(library.find(t => t.id === target), scope, text(raw.comparative_rationale));
+      validateExpansion(existing, scope, text(raw.comparative_rationale));
     } catch (error) { problems.push(error instanceof Error ? error.message : "Invalid expansion"); }
   }
   if (problems.length > 0) return { problem: problems.join("; ") };
@@ -447,7 +450,13 @@ function parseTactic(raw: Record<string, unknown>, library: LibraryTactic[], sup
     tactic: {
       references: references.map(({ entity_type, entity_id, reason }) => ({ entity_type, entity_id, reason })),
       proposal_kind: kind as "new" | "expansion" | "reuse", target_tactic_id: target, expansion_scope: scope, comparative_rationale: text(raw.comparative_rationale),
-      ...(recommendationResult.success ? { recommendation: recommendationResult.data } : {}),
+      ...(recommendationResult.success ? { recommendation: applyEvidenceDeadline(recommendationResult.data, {
+        deadline,
+        recordedReadout: kind === "reuse" ? existing?.evidence_available : null,
+        projectedStart: scope?.start_date,
+        duration,
+        lag,
+      }) } : {}),
       name: fields.name,
       type,
       evidence_question: fields.evidence_question,
@@ -458,8 +467,8 @@ function parseTactic(raw: Record<string, unknown>, library: LibraryTactic[], sup
         outcomes: fields.outcomes,
         data_source: fields.data_source,
         study_design: fields.study_design,
-        duration_months: raw.duration_months as number,
-        readout_lag_months: raw.readout_lag_months as number,
+        duration_months: duration,
+        readout_lag_months: lag,
         timing_rationale: fields.timing_rationale,
       },
     },
@@ -659,7 +668,7 @@ export const ideationModule: SynapseModule<IdeationInput, IdeationOutput> = {
               // Unused optional slots are valid unless a malformed row needs a target.
               for (const slot of omitted) if (!gap.repair_slots?.includes(slot)) slotProblems.delete(slot);
               for (const [id, row] of rows) {
-                const parsed = parseTactic(row, library, supportFor(gap.id));
+                const parsed = parseTactic(row, library, supportFor(gap.id), gap.brief?.objective?.evidence_needed_by);
                 const problem = row.gap_id !== gap.id ? "gap_id must match the gap offered for this slot."
                   : row.withdraw === true ? "A proposal slot requires a tactic, or omit the slot initially."
                   : "problem" in parsed ? parsed.problem : undefined;
@@ -762,7 +771,7 @@ export const ideationModule: SynapseModule<IdeationInput, IdeationOutput> = {
                 else done.set(id, "withdrawn");
                 continue;
               }
-              const parsed = parseTactic(raw, library, supportFor(before.gap_id));
+              const parsed = parseTactic(raw, library, supportFor(before.gap_id), gapById.get(before.gap_id)?.brief?.objective?.evidence_needed_by);
               if ("problem" in parsed) problems.set(id, parsed.problem);
               else done.set(id, { ...before, ...parsed.tactic });
             }
@@ -1105,9 +1114,8 @@ ${RECOMMENDATION_CONTRACT}`,
           }
           if (accepted.every(proposal => proposal.recommendation?.deadline.status === "late")) return {
             gap_id: gap.id, status: "no_timely_option" as const,
-            explanation: recorded?.status === "no_timely_option" ? recorded.explanation : `No accepted option meets the evidence deadline; the need remains unresolved. Longer-term options: ${accepted.map(proposal => proposal.recommendation!.deadline.explanation).join(" ")}`,
+            explanation: `No accepted option meets the evidence deadline; the need remains unresolved. Longer-term options: ${accepted.map(proposal => proposal.recommendation!.deadline.explanation).join(" ")}`,
           };
-          if (recorded?.status === "no_timely_option" && !accepted.some(proposal => proposal.recommendation?.deadline.status === "timely")) return recorded;
           return recorded?.status === "options" ? recorded : {
             gap_id: gap.id, status: "options" as const,
             explanation: "Options require human review; recorded coverage remains authoritative.",

@@ -53,6 +53,7 @@ export const EVIDENCE_DOMAINS = [
   "long_term_outcomes",
   "subpopulations",
   "health_system_impact",
+  "not_recorded",
 ] as const;
 export type EvidenceDomain = (typeof EVIDENCE_DOMAINS)[number];
 
@@ -80,6 +81,7 @@ export const DOMAIN_LABELS: Record<EvidenceDomain, string> = {
   long_term_outcomes: "Long-term outcomes",
   subpopulations: "Subpopulations",
   health_system_impact: "Health-system impact",
+  not_recorded: "Domain not recorded",
 };
 
 export const SOURCE_TYPES = [
@@ -191,6 +193,7 @@ export const TACTIC_TYPES = [
   "congress_abstract",
   "evidence_dissemination",
   "natural_history_study",
+  "not_recorded",
 ] as const;
 export type TacticType = (typeof TACTIC_TYPES)[number];
 
@@ -217,6 +220,7 @@ export const TACTIC_TYPE_LABELS: Record<TacticType, string> = {
   congress_abstract: "Congress abstract / manuscript",
   evidence_dissemination: "Evidence dissemination",
   natural_history_study: "Natural-history study",
+  not_recorded: "Type not recorded",
 };
 
 export const TACTIC_STATUSES = [

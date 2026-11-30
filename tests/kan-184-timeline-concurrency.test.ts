@@ -193,7 +193,7 @@ describe("KAN-184 timeline mutations", () => {
         return { activities: body.answer_for.map((id: string) => ({ id, depends_on: [] })) };
       }
       return { activities: body.activities.map((activity: { id: string }) => ({ id: activity.id,
-        start_offset_months: 0, duration_months: 6, readout_lag_months: 1, rationale: "Estimated from study design" })) };
+        start_date: "2026-01-01", duration_months: 6, readout_lag_months: 1, rationale: "Estimated from study design" })) };
     };
     const building = inside(() => timelineModule.run(timelineModule.inputSchema.parse({ anchor: "2026-01-01", persist: true }), ctx));
     // Attach immediately so an unexpected provider error cannot become an unhandled rejection.

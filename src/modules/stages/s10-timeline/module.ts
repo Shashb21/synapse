@@ -14,6 +14,7 @@ import { registerModule } from "@/modules/kernel/registry";
 import { recordEdit, requireRationale } from "@/modules/kernel/edit-records";
 import { completeAll, isTestStub, requireLlm } from "@/modules/kernel/llm";
 import type { Actor, ModuleContext, SynapseModule } from "@/modules/kernel/contracts";
+import { isTacticDate } from "@/lib/iegp/tactic-dates";
 import { enteredAssetDetails } from "@/lib/iegp/asset";
 import { prioritizationContextFromState } from "@/lib/iegp/planning-context";
 import { createProposedTactic, loadState } from "@/lib/iegp/store";
@@ -237,15 +238,15 @@ Return JSON only: {"activities":[{"id":"","depends_on":[{"id":"","reason":""}]}]
 const ESTIMATE_SYSTEM = `You schedule evidence-generation activities for a pharma Integrated Evidence Generation Plan (IEGP).
 
 For each activity, estimate only the fields listed in its "estimate" array:
-- start_offset_months: whole months after the plan anchor date when the work should start, given its validated priority band (or that it is not yet prioritized), its status (ongoing work may already have started), the key decisions and their dates it must inform, and the activities it depends on.
+- start_date: the proposed calendar start (YYYY-MM-DD) supported by the activity, priority and decision dates. Ongoing work may have started before the anchor.
 - duration_months: how long the work itself takes, from start to last data, for this design, population and data source.
 - readout_lag_months: months from the end of the work to results being available to decision-makers (analysis, reporting).
 
-Values fixed by the team are given as "fixed"; do not change them, but use them to sequence the rest. An activity should not start before the readouts it depends on. Keep each rationale to one or two sentences naming what drove the estimate.
+Keep team dates fixed. The scheduler applies accepted dependencies. Give null for a field that cannot be supported. Explain the estimate or name the missing information in the rationale.
 
 Answer for every activity you are given.
 
-Return JSON only: {"activities":[{"id":"","start_offset_months":0,"duration_months":0,"readout_lag_months":0,"rationale":""}]}`;
+Return JSON only: {"activities":[{"id":"","start_date":"YYYY-MM-DD","duration_months":0,"readout_lag_months":0,"rationale":""}]}`;
 
 const REMEDY = "rebuild the timeline or switch the S10 route in /admin/control.";
 
@@ -344,8 +345,8 @@ async function llmDependencies(
   return map;
 }
 
-const ESTIMATE_FIELD: Record<ScheduleField, "start_offset_months" | "duration_months" | "readout_lag_months"> = {
-  start: "start_offset_months",
+const ESTIMATE_FIELD: Record<ScheduleField, "start_date" | "duration_months" | "readout_lag_months"> = {
+  start: "start_date",
   duration: "duration_months",
   readout_lag: "readout_lag_months",
 };
@@ -410,11 +411,21 @@ async function llmEstimates(
     let complete = true;
     for (const field of missingSchedule(candidate)) {
       const key = ESTIMATE_FIELD[field];
-      const value = positive(row[key], field !== "duration");
-      const months = value === undefined ? undefined : Math.round(value);
-      if (months === undefined || (field === "duration" && months < 1)) complete = false;
-      else estimate[key] = months;
+      const value = row[key];
+      if (value === null) continue;
+      if (key === "start_date") {
+        if (typeof value === "string" && value.length === 10 && isTacticDate(value) &&
+          (candidate.tactic.status === "ongoing" || value >= args.anchor)) estimate.start_date = value;
+        else complete = false;
+      } else if (typeof value === "number" && Number.isSafeInteger(value) && value >= (key === "duration_months" ? 1 : 0)) {
+        estimate[key] = value;
+      } else complete = false;
     }
+    const start = candidate.tactic.start_date ?? estimate.start_date ?? args.anchor;
+    const duration = candidate.design.duration_months ?? estimate.duration_months ?? 0;
+    const lag = candidate.tactic.evidence_available ? 0 : (candidate.design.readout_lag_months ?? estimate.readout_lag_months ?? 0);
+    const remainingMonths = (9999 - Number(start.slice(0, 4))) * 12 + 12 - Number(start.slice(5, 7));
+    if (duration + lag > remainingMonths) complete = false;
     // Incomplete rows are left out so the caller asks again for them.
     if (complete) map.set(candidate.id, estimate);
   }
@@ -540,12 +551,8 @@ export const timelineModule: SynapseModule<TimelineInput, TimelineOutput> = {
     }
 
     const model = buildTimeline({ state, placements, designs, overrides, estimates, dependencies: asked, anchor });
-    // With AI off, undated activities simply wait for a person; the dated ones are saved.
-    if (ai && model.pending.length > 0) {
-      throw new Error(
-        `The timeline could not date ${model.pending.map((row) => row.tactic_name).join(", ")}. Nothing was saved; ${REMEDY}`,
-      );
-    }
+    // Explicitly unknown estimates and missing historical dates remain pending for review.
+    const datedByModel = model.activities.filter(activity => estimates.has(activity.id)).length;
     if (input.persist) {
       // Model calls happen before locking. Refuse stale output rather than
       // replacing metadata a person changed while the model was running.
@@ -599,14 +606,14 @@ export const timelineModule: SynapseModule<TimelineInput, TimelineOutput> = {
       activities: model.activities.length,
       months: model.window.months,
       unscheduled: model.unscheduled.length,
-      estimated: estimates.size,
+      estimated: datedByModel,
       asked_dependencies: asked.size,
       proposed_dependencies: model.activities.reduce((sum, row) => sum + row.meta.proposed_dependencies.length, 0),
       problems: model.problems.length,
     });
     return {
       output: model,
-      summary: `${plural(model.activities.length, "activity", "activities")} across ${plural(model.window.months, "month")}; ${estimates.size} dated by the model; ${plural(model.unscheduled.length, "open gap")} unscheduled`,
+      summary: `${plural(model.activities.length, "activity", "activities")} across ${plural(model.window.months, "month")}; ${datedByModel} dated by the model; ${plural(model.unscheduled.length, "open gap")} unscheduled`,
       evals: [
         { name: "activities", value: model.activities.length, unit: "count" },
         {

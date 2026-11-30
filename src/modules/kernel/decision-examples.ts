@@ -158,7 +158,7 @@ function toExample(row: Row): DecisionExample {
  * the audit log (category ai, outcome failed, KAN-90). The lesson is worked out
  * afterwards, off the request.
  */
-export async function recordDecisionExample(draft: DecisionExampleDraft): Promise<string | null> {
+export async function recordDecisionExample(draft: DecisionExampleDraft, options?: { transactional: true }): Promise<string | null> {
   if (inEvaluationIsolation()) return null;
   try {
     await ensureTable();
@@ -179,8 +179,9 @@ export async function recordDecisionExample(draft: DecisionExampleDraft): Promis
     const who = await currentAttribution();
     const actorName = draft.actor?.name ?? who.name;
     const id = newId("dex");
-    const inserted = await sharedDb().execute(sql`
-      insert into decision_examples
+    const writer = options?.transactional ? db() : sharedDb();
+    const inserted = await writer.execute(sql`
+      insert into public.decision_examples
         (id, workspace_id, stage, kind, subject_id, ai_input, ai_output, outcome, final, rationale,
          lesson, lesson_status, model, provider_id, created_at, run_id, prompt_version, actor, replay_input, replay_exclusion_reason, priority_review_hash, capture_key,
          actor_principal, actor_name)
@@ -198,9 +199,10 @@ export async function recordDecisionExample(draft: DecisionExampleDraft): Promis
     `);
     if ((inserted as unknown as { id: string }[]).length === 0) return null;
     // Off the request: the person's action does not wait for the lesson.
-    void computeLesson(id).catch((error) => console.error("[learning] lesson failed", id, error));
+    if (!options?.transactional) void computeLesson(id).catch((error) => console.error("[learning] lesson failed", id, error));
     return id;
   } catch (error) {
+    if (options?.transactional) throw error;
     console.error("[learning] could not record a decision example", draft.kind, draft.subject_id, error);
     await recordAuditBestEffort({
       category: "ai",

@@ -365,6 +365,8 @@ describe("audited direct gap edits", () => {
     expect([200, 400]).toContain(confirmation.status);
     const latest = (await placements()).find(row => row.gap_id === gap.id)!;
     expect(latest).toMatchObject({ validated: false, needs_review: true });
+    expect((await scoped(loadState)).gaps.find(row => row.id === gap.id)?.human_validated).toBe(false);
+    expect((await post({ action: "validate_gap", gap_id: gap.id, note: "Confirm the revised evidence assessment" })).status).toBe(200);
     expect((await post({ action: "validate_band", gap_id: gap.id, band: "high", reason: "Reconfirmed for the revised statement", expected_version: latest.version }, true)).status).toBe(200);
     expect(ideationBandOrder(await placements()).has(gap.id)).toBe(true);
     const id = await scoped(() => createGap({ ...auditActor, statement: "Unplaced gap", objective_id: ctx.objectives[0]!.id }));

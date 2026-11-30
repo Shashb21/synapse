@@ -204,6 +204,8 @@ export type ActivityDesign = {
 
 /** A model's estimate for the schedule fields an activity is missing. */
 export type ScheduleEstimate = {
+  start_date?: string;
+  /** Earlier replay fixtures and internal callers use offsets. */
   start_offset_months?: number;
   duration_months?: number;
   readout_lag_months?: number;
@@ -533,7 +535,7 @@ export function buildTimeline(args: {
     const tactic = candidate.tactic;
     const missing: ScheduleField[] = [];
 
-    const start = tactic.start_date ?? (estimate?.start_offset_months !== undefined ? addMonths(anchor, estimate.start_offset_months) : null);
+    const start = tactic.start_date ?? estimate?.start_date ?? (estimate?.start_offset_months !== undefined ? addMonths(anchor, estimate.start_offset_months) : null);
     if (!start) missing.push("start");
     const duration = candidate.design.duration_months ?? estimate?.duration_months ?? null;
     if (duration === null) missing.push("duration");
@@ -548,7 +550,9 @@ export function buildTimeline(args: {
         ...(candidate.expansion ? {expansion_id: candidate.expansion.id, parent_activity_id: activityId(tactic.id), parent_tactic_name: candidate.parent_name, expansion_version: candidate.expansion.version, expansion_scope: candidate.expansion.scope} : {}),
         tactic_name: tactic.name,
         missing,
-        reason: `No ${missing.map((field) => field.replace("_", " ")).join(", ")} yet. Date it by hand, or rebuild the timeline to have the model estimate ${missing.length === 1 ? "it" : "them"}.`,
+        reason: candidate.tactic.status === "completed"
+          ? "Historical dates are incomplete. Record the missing dates from the completed work."
+          : estimate?.rationale ?? `No ${missing.map((field) => field.replace("_", " ")).join(", ")} yet. Date it by hand or review the scheduling inputs.`,
       });
       continue;
     }

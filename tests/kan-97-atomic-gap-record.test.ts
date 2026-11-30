@@ -113,7 +113,7 @@ async function makePartialGap() {
 async function decorate(gapId: string, tacticId: string, source: Awaited<ReturnType<typeof addSource>>) {
   const at = new Date().toISOString();
   await db().insert(kernel.priorityPlacements).values({
-    gap_id: gapId, axis_scores: {}, suggested_band: "high", suggested_rationale: "Model", band: "high",
+    gap_id: gapId, axis_scores: { urgency: 4 }, suggested_band: "high", suggested_rationale: "Model", band: "high",
     validated: true, rationale: "Blocks the HTA dossier", actor_name: ACTOR.name, actor_function: ACTOR.function, at,
   });
   await db().insert(kernel.ideationProposals).values({
@@ -142,9 +142,15 @@ async function decorate(gapId: string, tacticId: string, source: Awaited<ReturnT
 }
 
 describe("KAN-97 split and rewrite carry the gap's record", () => {
-  it("a split moves priority (to re-validate), ideas, timeline and the suggestion to the open child; groups and rejections to both", async () => {
+  it("a split preserves the parent priority and ideas in history and sends active links to the appropriate children", async () => {
     const { gapId, tacticId, source } = await makePartialGap();
     const { suggestionId } = await decorate(gapId, tacticId, source);
+    const [pending] = await db().select().from(kernel.ideationProposals).where(eq(kernel.ideationProposals.gap_id, gapId));
+    await db().insert(kernel.ideationProposals).values({ ...pending!, id: "IDEA-decided", status: "accepted", decided_by: "Original reviewer", decision_rationale: "Accepted for the original population." });
+    const [sourceCoverage] = (await loadState()).coverages.filter(row => row.gap_id === gapId);
+    const [originalTactic] = await db().select().from(t.tactics).where(eq(t.tactics.id, tacticId));
+    await db().insert(t.tactics).values({ ...originalTactic!, id: "TAC-leftover" });
+    await db().insert(t.coverages).values({ ...sourceCoverage!, id: "COV-leftover", tactic_id: "TAC-leftover", overall: "limited" });
     const before = (await loadState()).gaps.find((g) => g.id === gapId)!;
     const { addressedId, openId } = await splitPartialGap({
       expected_resolution: gapResolutionVersion(await loadState(), gapId), note: "Separate the covered and remaining evidence scope",
@@ -156,11 +162,17 @@ describe("KAN-97 split and rewrite carry the gap's record", () => {
     });
     const state = await loadState();
     const [placement] = await db().select().from(kernel.priorityPlacements).where(eq(kernel.priorityPlacements.gap_id, openId));
-    expect(placement).toMatchObject({ band: "high", validated: false });
-    expect(placement!.rationale).toMatch(new RegExp(`Carried from ${gapId}.*Blocks the HTA dossier`));
+    expect(placement).toBeUndefined();
+    expect(state.coverages.find(row => row.gap_id === openId && row.tactic_id === "TAC-leftover")).toMatchObject({
+      overall: "unassessed", needs_review: true, overall_lock: { locked: false },
+    });
+    expect(state.coverages.find(row => row.id === "COV-leftover")).toMatchObject({ overall: "limited", overall_lock: { locked: true } });
     expect(await db().select().from(kernel.priorityPlacements).where(eq(kernel.priorityPlacements.gap_id, gapId))).toHaveLength(0);
     const [idea] = await db().select().from(kernel.ideationProposals).where(eq(kernel.ideationProposals.id, `IDEA-${gapId}`));
-    expect(idea!.gap_id).toBe(openId);
+    expect(idea).toMatchObject({ gap_id: gapId, status: "rejected" });
+    expect(idea!.decision_rationale).toContain("Superseded");
+    const [decided] = await db().select().from(kernel.ideationProposals).where(eq(kernel.ideationProposals.id, "IDEA-decided"));
+    expect(decided).toMatchObject({ gap_id: gapId, status: "accepted", decided_by: "Original reviewer", decision_rationale: "Accepted for the original population." });
     const [activity] = await db().select().from(kernel.timelineActivities).where(eq(kernel.timelineActivities.id, `ACT-${tacticId}`));
     expect(activity!.gap_ids).toEqual([addressedId]);
     const groups = state.breakout_group_gaps.filter((row) => row.gap_id !== gapId && [addressedId, openId].includes(row.gap_id));
@@ -182,7 +194,8 @@ describe("KAN-97 split and rewrite carry the gap's record", () => {
     const version = state.gap_versions.find((row) => row.live_gap_id === openId && row.retired_gap_id === gapId)!;
     expect(version.snapshot).toMatchObject({ settings: before.settings, objective_id: before.objective_id });
     expect(version.snapshot!.priority).toMatchObject({ band: "high", validated: true });
-    expect(version.snapshot!.carried).toMatchObject({ priority: [openId], ideas: [`IDEA-${gapId}`] });
+    expect(version.snapshot!.priority).toMatchObject({ axis_scores: { urgency: 4 } });
+    expect(version.snapshot!.carried?.historical_ideas).toEqual(expect.arrayContaining([`IDEA-${gapId}`, "IDEA-decided"]));
     expect(await findGapOrphans()).toEqual([]);
   });
 
@@ -206,6 +219,15 @@ describe("KAN-97 split and rewrite carry the gap's record", () => {
 });
 
 describe("KAN-97 confirmation", () => {
+  it("requires fresh confirmation for a reworded gap and attributes the previous confirmation", async () => {
+    await resetDemoSetup();
+    const id = await createGap({ name: "Comparison", statement: "Compare outcomes in adults.", domain: "comparative_effectiveness", ...who });
+    await validateGap({ gap_id: id, ...who, note: "Reviewed the adult population." });
+    const original = (await loadState()).gaps.find(gap => gap.id === id)!;
+    await modifyGap({ gap_id: id, expected_gap: original, statement: "Compare outcomes in children.", rationale: "The population changed.", ...who });
+    expect((await loadState()).gaps.find(gap => gap.id === id)).toMatchObject({ human_validated: false, validated_at: null, validated_by: null });
+    expect((await listEdits({ entity_id: id })).find(e => e.field === "confirmation")?.before).toContain(ACTOR.name);
+  });
   it("validating records who, when and why; a later edit keeps it; a merge reword clears it with a reason", async () => {
     await resetDemoSetup();
     const { source_id, olderPatients } = await addSource();

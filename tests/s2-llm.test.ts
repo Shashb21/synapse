@@ -165,6 +165,16 @@ describe("S2 on the model path", () => {
     }
   };
 
+  it("retains an evidenced gap when its domain is not recorded", async () => {
+    const { ctx } = context(call => {
+      if (call.purpose.startsWith("gap-proposer:")) return { gaps: [{ ...gapB, domain: "not_recorded" }] };
+      if (call.purpose === "gap-critic") return keepAll(call);
+      return { decisions: [{ subject: L1(), verdict: "accept", confidence: 75, reason: "A question is documented", duplicate_of: null }] };
+    });
+    const { output } = await gapExtractModule.run(input(), ctx);
+    expect(output.accepted[0]).toMatchObject({ domain: "not_recorded", source_quote: QUOTE_B });
+  });
+
   it("throws before doing anything when no LLM is connected", async () => {
     const { ctx, calls } = context(() => ({}), false);
     await expect(gapExtractModule.run(input(), ctx)).rejects.toBeInstanceOf(NoRouteError);

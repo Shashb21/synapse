@@ -156,7 +156,7 @@ export function projectReplayDecision(example: DecisionExample, output: unknown)
     if (example.kind === 's8_band') {
         const placements = Array.isArray(o.placements) ? o.placements.filter(row => row.gap_id === example.subject_id) : [];
         const row = placements.length === 1 ? placements[0] : null;
-        return row && row.support_status !== 'unsupported' ? { kind: example.kind, subject_id: example.subject_id, decision: 'accept', band: String(row.suggested_band) } : null;
+        return row?.suggested_band && row.support_status !== 'unsupported' ? { kind: example.kind, subject_id: example.subject_id, decision: 'accept', band: String(row.suggested_band) } : null;
     }
     if (example.kind === 's9_proposal') {
         const slot = example.ai_input.slot_id;

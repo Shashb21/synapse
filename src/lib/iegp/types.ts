@@ -316,6 +316,8 @@ export type GapVersionSnapshot = {
   validation_rationale: string | null;
   new_source_at: string | null;
   related_gap_ids: string[];
+  /** Model claims kept with their originating run after the reviewer applies a split. */
+  split_proposal?: { run_id: string; uncovered_dimensions: string[] };
   /** The S8 placement it held, before it moved to a successor or was closed. */
   priority?: Record<string, unknown> | null;
   /** Coverages the split or rewrite did not select: they stay on the retired gap. */

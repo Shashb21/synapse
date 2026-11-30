@@ -145,7 +145,8 @@ export function SplitGapDialog({
   const countingIds = tactics.filter((t) => t.counts_toward_addressing).map((t) => t.expansion_id ?? t.id);
   const defaultAddressed = countingIds;
   const [addressedTacticIds, setAddressedTacticIds] = useState<string[]>(defaultAddressed);
-  const [openTacticIds, setOpenTacticIds] = useState<string[]>([]);
+  const defaultOpen = tactics.filter(t => t.overall !== null && t.status !== "cancelled" && !defaultAddressed.includes(t.expansion_id ?? t.id)).map(t => t.expansion_id ?? t.id);
+  const [openTacticIds, setOpenTacticIds] = useState<string[]>(defaultOpen);
   const [rationale, setRationale] = useState("");
   const [proposing, setProposing] = useState(false);
   const ai = useAiEnabled("partial_split");
@@ -178,7 +179,7 @@ export function SplitGapDialog({
     setRewriteName(gapName);
     setRewriteStatus("validated_open");
     setAddressedTacticIds(defaultAddressed);
-    setOpenTacticIds([]);
+    setOpenTacticIds(defaultOpen);
     setRationale("");
     setProposalNote(null);
     setProposing(false);
@@ -229,6 +230,7 @@ export function SplitGapDialog({
           open_statement?: string;
           uncovered_dimensions?: string[];
           addressed_tactic_ids: string[];
+          open_tactic_ids?: string[];
           confidence: number;
           rationale: string[];
         } | null;
@@ -257,6 +259,7 @@ export function SplitGapDialog({
     setUncoveredDimensions(proposal.uncovered_dimensions ?? []);
     if (proposal.addressed_tactic_ids.length > 0) {
       setAddressedTacticIds(proposal.addressed_tactic_ids);
+      setOpenTacticIds(proposal.open_tactic_ids ?? []);
     }
     // A suggestion, not a user edit — accepting it as-is still needs no rationale.
     setTouched(false);
@@ -442,7 +445,9 @@ export function SplitGapDialog({
                 tactics={tactics.filter(t => t.counts_toward_addressing)}
                 selected={addressedTacticIds}
                 onToggle={(id) => {
+                  const wasAddressed = addressedTacticIds.includes(id);
                   setAddressedTacticIds((prev) => toggleId(prev, id));
+                  setOpenTacticIds(prev => wasAddressed ? [...new Set([...prev, id])] : prev.filter(scope => scope !== id));
                   setTouched(true);
                 }}
                 empty="No mapped tactics on this gap."
@@ -451,7 +456,7 @@ export function SplitGapDialog({
             <section className="border border-border bg-card p-3 rounded-lg">
               <h3 className="text-callout font-semibold">Open</h3>
               <p className="mt-1 text-caption text-muted-foreground">
-                Residual evidence need. Remaining tactics are optional (usually none until Tactics).
+                Select the remaining mapped scopes to review against the open question.
               </p>
               <label className="mt-3 grid gap-1 text-callout text-muted-foreground">
                 Title
